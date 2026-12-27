@@ -13,7 +13,7 @@ It provides both the low-level diagrammatic multiplication algorithm (**Algorith
 | $SO(n)$ | `SpecialOrthogonalLinear` | $(k,l)$-Brauer $\cup$ $(l+k)\backslash n$ | $(k+l-1)!! + \binom{l+k}{n}(l+k-n-1)!!$ | $\Psi : \mathcal{BG}(n) \to \mathcal{C}(SO(n))$ |
 | $S_n$ | `SymmetricLinear` | $(k,l)$-partition ($\le n$ blocks) | $\sum_{r=1}^{\min(n,k+l)} S(k+l, r)$ | $\Theta : \mathcal{P}(n) \to \mathcal{C}(S_n)$ |
 
-For a full critique of the paper, sign-convention analysis, the $SO(n)$ contraction-order crossover finding, and an errata table for `arXiv:2304.14165`, see [REVIEW.md](REVIEW.md).
+For a full critique of the paper, sign-convention analysis, the $SO(n)$ contraction-order crossover finding, and an errata table for `arXiv:2304.14165`, see [REVIEW.md](REVIEW.md). For the formal technical write-up (Propositions 1–4, status table, `Safe-SVD`, physics benchmarks, and open problems), see [TECHNICAL_NOTE.md](TECHNICAL_NOTE.md).
 
 ---
 
@@ -244,6 +244,7 @@ brauer-equivariant-layers/
 │   └── basis_sparse_compile.ipynb # One-click Colab Safe-SVD, sparse outputs & torch.compile notebook
 ├── pyproject.toml
 ├── REVIEW.md            # Technical review & errata for arXiv:2304.14165
+├── TECHNICAL_NOTE.md    # Formal technical write-up (paper-writing-templates structure)
 └── README.md
 ```
 
