@@ -1,4 +1,4 @@
-"""Theoretical FLOPs analysis and empirical PyTorch benchmarks.
+"""Theoretical FLOPs analysis and empirical PyTorch benchmarks (CPU or CUDA).
 
 Compares:
 - Naive dense matrix-vector multiply: O(n^{l+k})
@@ -20,6 +20,18 @@ from .algorithm import compile_diagram_plan, estimate_so_flops, matrix_mult_eins
 from .dense import build_equivariant_matrix
 from .diagrams import Group, PartitionDiagram
 from .factor import factor
+
+
+def get_device(prefer_cuda: bool = True) -> torch.device:
+    """Select CUDA if requested and available, otherwise safely fall back to CPU."""
+    if prefer_cuda and torch.cuda.is_available():
+        return torch.device("cuda")
+    return torch.device("cpu")
+
+
+def _synchronize(device: torch.device) -> None:
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
 
 
 @dataclass
@@ -124,14 +136,30 @@ def compute_flops(group: str | Group, diagram: PartitionDiagram, n: int) -> Flop
     )
 
 
-def _time_callable(fn: Callable[[], torch.Tensor], warmup: int = 5, repeats: int = 25) -> float:
+def _time_callable(
+    fn: Callable[[], torch.Tensor],
+    device: torch.device,
+    warmup: int = 5,
+    repeats: int = 25,
+) -> float:
     for _ in range(warmup):
         _ = fn()
+    _synchronize(device)
     start = time.perf_counter()
     for _ in range(repeats):
         _ = fn()
+    _synchronize(device)
     elapsed = time.perf_counter() - start
     return (elapsed / repeats) * 1000.0  # ms
+
+
+def _resolve_device(device: torch.device | str | None) -> torch.device:
+    if device is None:
+        return get_device(prefer_cuda=True)
+    dev = torch.device(device)
+    if dev.type == "cuda" and not torch.cuda.is_available():
+        return torch.device("cpu")
+    return dev
 
 
 def benchmark_diagram(
@@ -142,40 +170,57 @@ def benchmark_diagram(
     dtype: torch.dtype = torch.float32,
     warmup: int = 5,
     repeats: int = 30,
-) -> dict[str, float]:
-    """Benchmark wall-clock latency (ms) of Algorithm 1 vs naive dense (and variants)."""
+    device: torch.device | str | None = None,
+    max_dense_elements: int = 64_000_000,
+) -> dict[str, float | str]:
+    """Benchmark wall-clock latency (ms) of Algorithm 1 vs naive dense (and variants).
+
+    Uses CUDA with proper synchronization when available (unless ``device="cpu"``),
+    otherwise falls back gracefully to CPU.
+    """
+    dev = _resolve_device(device)
     g = Group.parse(group)
     k, l = diagram.k, diagram.l
     shape = (batch_size,) + (n,) * k if batch_size > 1 else (n,) * k
-    v = torch.randn(*shape, dtype=dtype)
-    results: dict[str, float] = {}
+    v = torch.randn(*shape, dtype=dtype, device=dev)
+    results: dict[str, float | str] = {"device": str(dev)}
 
     # Algorithm 1 (paper order)
-    plan_paper = compile_diagram_plan(g, diagram, n, contract_before_chi=False, precompute_chi=True)
-    results["algorithm1_ms"] = _time_callable(lambda: plan_paper(v), warmup=warmup, repeats=repeats)
+    plan_paper = compile_diagram_plan(
+        g, diagram, n, contract_before_chi=False, precompute_chi=True, device=dev
+    )
+    results["algorithm1_ms"] = _time_callable(
+        lambda: plan_paper(v), device=dev, warmup=warmup, repeats=repeats
+    )
 
     # SO(n) optimized order (contract B before chi)
     if g == Group.SO and not diagram.is_brauer and plan_paper.factorization.b > 0:
-        plan_opt = compile_diagram_plan(g, diagram, n, contract_before_chi=True, precompute_chi=True)
+        plan_opt = compile_diagram_plan(
+            g, diagram, n, contract_before_chi=True, precompute_chi=True, device=dev
+        )
         results["so_b_before_chi_ms"] = _time_callable(
-            lambda: plan_opt(v), warmup=warmup, repeats=repeats
+            lambda: plan_opt(v), device=dev, warmup=warmup, repeats=repeats
         )
 
     # einsum baseline for O(n) / S_n / Brauer SO(n)
     if g in (Group.O, Group.SN) or (g == Group.SO and diagram.is_brauer):
         results["einsum_ms"] = _time_callable(
-            lambda: matrix_mult_einsum(g, diagram, v, n), warmup=warmup, repeats=repeats
-        )
-
-    # Dense naive baseline (skip if matrix exceeds ~64M elements to avoid OOM)
-    if n ** (l + k) <= 64_000_000:
-        mat = build_equivariant_matrix(g, diagram, n, dtype=dtype)
-        v_flat = v.reshape(-1, n**k)
-        results["dense_ms"] = _time_callable(
-            lambda: (v_flat @ mat.T).reshape(v.shape[: v.ndim - k] + (n,) * l),
+            lambda: matrix_mult_einsum(g, diagram, v, n),
+            device=dev,
             warmup=warmup,
             repeats=repeats,
         )
-        results["speedup_vs_dense"] = results["dense_ms"] / results["algorithm1_ms"]
+
+    # Dense naive baseline (skip if matrix exceeds max_dense_elements to avoid OOM)
+    if n ** (l + k) <= max_dense_elements:
+        mat = build_equivariant_matrix(g, diagram, n, dtype=dtype, device=dev)
+        v_flat = v.reshape(-1, n**k)
+        results["dense_ms"] = _time_callable(
+            lambda: (v_flat @ mat.T).reshape(v.shape[: v.ndim - k] + (n,) * l),
+            device=dev,
+            warmup=warmup,
+            repeats=repeats,
+        )
+        results["speedup_vs_dense"] = float(results["dense_ms"]) / float(results["algorithm1_ms"])
 
     return results

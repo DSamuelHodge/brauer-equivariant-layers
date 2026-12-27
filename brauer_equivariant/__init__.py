@@ -14,7 +14,7 @@ from .algorithm import (
     permute,
     planar_mult,
 )
-from .benchmarks import FlopsComparison, benchmark_diagram, compute_flops
+from .benchmarks import FlopsComparison, benchmark_diagram, compute_flops, get_device
 from .dense import (
     build_equivariant_matrix,
     build_grood_matrix,
@@ -102,4 +102,5 @@ __all__ = [
     "FlopsComparison",
     "compute_flops",
     "benchmark_diagram",
+    "get_device",
 ]

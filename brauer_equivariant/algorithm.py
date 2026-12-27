@@ -397,13 +397,14 @@ def compile_diagram_plan(
     contract_before_chi: bool | Literal["auto"] = False,
     through_order: Literal["bottom", "top"] = "bottom",
     precompute_chi: bool = True,
+    device: torch.device | str | None = None,
 ) -> CompiledDiagramPlan:
     """Pre-factor a diagram and cache its Levi-Civita indices for repeated forward passes."""
     g = Group.parse(group)
     fact = factor(g, diagram, n=n, through_order=through_order)
     chi_cache = None
     if precompute_chi and g == Group.SO and fact.is_grood:
-        chi_cache = levi_civita_indices(n, fact.s)
+        chi_cache = levi_civita_indices(n, fact.s, device=device)
     return CompiledDiagramPlan(
         group=g,
         diagram=diagram,

@@ -180,6 +180,10 @@ python -m pytest -v
 python examples/demo_and_benchmark.py
 ```
 
+Or run the interactive benchmark notebook (auto-selects **CUDA** if available, falling back cleanly to **CPU**):
+
+- [notebooks/benchmarks.ipynb](notebooks/benchmarks.ipynb) — installs with `pip install -e ".[notebook]"` for matplotlib plots.
+
 The test suite (**101 tests**) verifies:
 - Diagram enumeration counts (double factorials, Bell/Stirling numbers, $(l+k)\backslash n$) and planarity.
 - All 4 worked examples from Appendices D & E down to exact cycle notation and $\le 3 \times 10^{-16}$ error.
@@ -204,6 +208,8 @@ brauer-equivariant-layers/
 ├── tests/               # 101 pytest checks
 ├── examples/
 │   └── demo_and_benchmark.py
+├── notebooks/
+│   └── benchmarks.ipynb # Interactive CPU/CUDA benchmark notebook with plots
 ├── pyproject.toml
 ├── REVIEW.md            # Technical review & errata for arXiv:2304.14165
 └── README.md

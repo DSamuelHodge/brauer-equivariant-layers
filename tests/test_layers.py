@@ -124,3 +124,18 @@ def test_training_o3_invariant_mlp() -> None:
         opt.step()
     final_loss = ((model(x) - y) ** 2).mean().item()
     assert final_loss < 0.05 * init_loss
+
+
+def test_benchmark_device_fallback() -> None:
+    """get_device and benchmark_diagram safely fall back to CPU if CUDA is unavailable."""
+    from brauer_equivariant import benchmark_diagram, get_device
+
+    dev = get_device(prefer_cuda=True)
+    expected = "cuda" if torch.cuda.is_available() else "cpu"
+    assert dev.type == expected
+    assert get_device(prefer_cuda=False).type == "cpu"
+
+    d = PartitionDiagram.from_blocks(k=2, l=0, blocks=[(1, 2)], one_indexed=True)
+    res = benchmark_diagram("O", d, n=3, device="cuda", warmup=1, repeats=2)
+    assert res["device"] == expected
+    assert res["algorithm1_ms"] >= 0.0
