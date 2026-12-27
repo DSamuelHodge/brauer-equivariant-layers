@@ -87,7 +87,7 @@ Key options:
 
 ### 3. Differentiable Layers & Equivariant MLPs
 
-Layer tensors use shape `(batch, channels, n, ..., n)` (unbatched `(channels, n, ..., n)` is also accepted). Biases live in the $G$-invariant subspace $\operatorname{Hom}_G(\mathbb{R}, (\mathbb{R}^n)^{\otimes l})$, spanned by $(0, l)$-diagrams.
+Layer tensors use shape `(batch, channels, n, ..., n)` (unbatched `(channels, n, ..., n)` is also accepted). Biases live in the $G$-invariant subspace $\mathrm{Hom}_G(\mathbb{R}, (\mathbb{R}^n)^{\otimes l})$, spanned by $(0, l)$-diagrams.
 
 ```python
 import torch

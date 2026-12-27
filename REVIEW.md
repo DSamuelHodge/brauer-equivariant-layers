@@ -7,7 +7,7 @@
 
 ## 1. Executive Summary
 
-Pearce-Crump presents **Algorithm 1 (`MATRIX-MULT`)**, a diagrammatic algorithm for multiplying a tensor $v \in (\mathbb{R}^n)^{\otimes k}$ by any spanning-set matrix of linear $G$-equivariant maps $\operatorname{Hom}_G((\mathbb{R}^n)^{\otimes k}, (\mathbb{R}^n)^{\otimes l})$ for the classical groups:
+Pearce-Crump presents **Algorithm 1 (`MATRIX-MULT`)**, a diagrammatic algorithm for multiplying a tensor $v \in (\mathbb{R}^n)^{\otimes k}$ by any spanning-set matrix of linear $G$-equivariant maps $\mathrm{Hom}_G((\mathbb{R}^n)^{\otimes k}, (\mathbb{R}^n)^{\otimes l})$ for the classical groups:
 
 - **Orthogonal group $O(n)$:** $(k,l)$-Brauer diagrams via the Brauer category $\mathcal{B}(n)$ and functor $\Phi : \mathcal{B}(n) \to \mathcal{C}(O(n))$.
 - **Symplectic group $Sp(n)$ ($n = 2m$):** $(k,l)$-Brauer diagrams via the functor $X : \mathcal{B}(n) \to \mathcal{C}(Sp(n))$ in the symplectic basis $(1, 1', \dots, m, m')$.
@@ -82,14 +82,14 @@ Appendix C treats `FACTOR`, `PERMUTE`, and all top-row copy/scatter operations a
 
 | Location | In Paper | Should Be |
 |---|---|---|
-| Theorem 2.8 (`brauerSp(n)functor`) | $\operatorname{Hom}_{\mathcal{C}(Sp(n))}(\Phi(k), \Phi(l))$ | $(X(k), X(l))$; domain is $\mathcal{B}(-n)$ for strict functoriality |
+| Theorem 2.8 (`brauerSp(n)functor`) | $\mathrm{Hom}_{\mathcal{C}(Sp(n))}(\Phi(k), \Phi(l))$ | $(X(k), X(l))$; domain is $\mathcal{B}(-n)$ for strict functoriality |
 | Theorem 2.9 (`brauerSO(n)functor`) | "for any objects $k, l$ of $\mathcal{B}(n)$" | $\mathcal{BG}(n)$ |
-| Theorem 2.9 (`brauerSO(n)functor`) | $\operatorname{Hom}_{\mathcal{C}(SO(n))}(\Phi(k), \Phi(l))$ | $(\Psi(k), \Psi(l))$ |
+| Theorem 2.9 (`brauerSO(n)functor`) | $\mathrm{Hom}_{\mathcal{C}(SO(n))}(\Phi(k), \Phi(l))$ | $(\Psi(k), \Psi(l))$ |
 | Theorem 2.9 (`brauerSO(n)functor`) | $d_\alpha \mapsto H_\beta$ | $d_\alpha \mapsto H_\alpha$ |
 | Appendix C.3 (`SO(n)` Step 1 additions) | $\frac{n!}{(n-s)! - 1}(n-s)!$ | $\frac{n!}{(n-s)!}((n-s)! - 1)$ |
 | Appendix C.3 (`SO(n)` Step 2) | $O(n^{k+s-(n-s)-1})$ stated unconditionally | Holds for $b \ge 1$; cost is $0$ when $b=0$ |
 | Appendix E Step 1 & Step 3 | "bottom/top row **pair** diagram" | "bottom/top row **block** diagram" (blocks can have any size in $S_n$) |
-| Appendix E Step 2 | $\sum_{j=i}^{d} |D_j^U|$ | $\sum_{j=1}^{d} |D_j^U|$ |
+| Appendix E Step 2 | $\sum_{j=i}^{d} \lvert D_j^U \rvert$ | $\sum_{j=1}^{d} \lvert D_j^U \rvert$ |
 | Appendix E Step 2 & 3 | Product index $n$ shadows vector-space dimension $n$ | Use distinct index (e.g., $r$ or $p$) |
 | Appendix D.1 / D.2 worked examples | Fig. 2a uses `through_order="top"` | Consistent, but implicit; Appendix E Fig. 6 uses `through_order="bottom"` |
 
