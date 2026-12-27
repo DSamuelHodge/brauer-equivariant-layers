@@ -1,0 +1,218 @@
+# brauer-equivariant
+
+A differentiable PyTorch implementation of **Edward Pearce-Crump (2023)**, *"An Algorithm for Computing with Brauer’s Group Equivariant Neural Network Layers"* (`arXiv:2304.14165`).
+
+It provides both the low-level diagrammatic multiplication algorithm (**Algorithm 1: `MATRIX-MULT`**) and batched, multi-channel `nn.Module` layers equivariant to four classical symmetry groups on tensor power spaces $(\mathbb{R}^n)^{\otimes k} \to (\mathbb{R}^n)^{\otimes l}$:
+
+| Group | Class | Diagrams | Spanning/Basis Size | Functor |
+|---|---|---|---|---|
+| $O(n)$ | `OrthogonalLinear` | $(k,l)$-Brauer | $(k+l-1)!!$ (even $k+l$) | $\Phi : \mathcal{B}(n) \to \mathcal{C}(O(n))$ |
+| $Sp(n)$, $n=2m$ | `SymplecticLinear` | $(k,l)$-Brauer (symplectic basis) | $(k+l-1)!!$ (even $k+l$) | $X : \mathcal{B}(-n) \to \mathcal{C}(Sp(n))$ |
+| $SO(n)$ | `SpecialOrthogonalLinear` | $(k,l)$-Brauer $\cup$ $(l+k)\backslash n$ | $(k+l-1)!! + \binom{l+k}{n}(l+k-n-1)!!$ | $\Psi : \mathcal{BG}(n) \to \mathcal{C}(SO(n))$ |
+| $S_n$ | `SymmetricLinear` | $(k,l)$-partition ($\le n$ blocks) | $\sum_{r=1}^{\min(n,k+l)} S(k+l, r)$ | $\Theta : \mathcal{P}(n) \to \mathcal{C}(S_n)$ |
+
+For a full critique of the paper, sign-convention analysis, the $SO(n)$ contraction-order crossover finding, and an errata table for `arXiv:2304.14165`, see [REVIEW.md](REVIEW.md).
+
+---
+
+## Installation
+
+Requires Python `>= 3.10`, `torch >= 2.0`, and `numpy >= 1.24`.
+
+```bash
+git clone https://github.com/DSamuelHodge/brauer-equivariant-layers.git
+cd brauer-equivariant-layers
+
+# With uv (recommended)
+uv venv --python 3.12 .venv
+uv pip install --python .venv/Scripts/python.exe -e ".[dev]"   # Windows
+# uv pip install --python .venv/bin/python -e ".[dev]"        # Linux / macOS
+```
+
+---
+
+## How to Use the API
+
+### 1. Diagrams & Factorization (`FACTOR`)
+
+Top vertices (output, $l$) are indexed $0, \dots, l-1$; bottom vertices (input, $k$) are indexed $l, \dots, l+k-1$. Pass `one_indexed=True` to match the paper's notation.
+
+```python
+from brauer_equivariant import (
+    PartitionDiagram,
+    generate_diagrams,
+    factor,
+    format_perm_cycles,
+)
+
+# Enumerate all spanning/basis diagrams for a group
+diags = generate_diagrams(group="SO", k=2, l=1, n=3)
+
+# Or construct a specific diagram (e.g., Appendix D.3 / Fig. 2b)
+d = PartitionDiagram.from_blocks(
+    k=5, l=4, blocks=[(1,), (2, 3), (4, 7), (5,), (6,), (8, 9)], one_indexed=True
+)
+fact = factor("SO", d, n=3)
+print(format_perm_cycles(fact.sigma_k))  # (13524)
+print(format_perm_cycles(fact.sigma_l))  # (1432)
+print(fact.planar_diagram.is_planar())   # True
+```
+
+### 2. Single-Diagram Forward Pass (`MATRIX-MULT`)
+
+Input tensors have shape `(*prefix, n, ..., n)` with `k` trailing axes of size `n` (any batch/channel prefix is supported). Output has shape `(*prefix, n, ..., n)` with `l` trailing axes.
+
+```python
+import torch
+from brauer_equivariant import matrix_mult, compile_diagram_plan
+
+v = torch.randn(16, 3, 3, 3, 3, 3)  # batch=16, k=5, n=3
+
+# One-shot call
+w = matrix_mult("SO", d, v, n=3, contract_before_chi="auto")  # (16, 3, 3, 3, 3)
+
+# Cached plan (pre-factors diagram and caches Levi-Civita indices)
+plan = compile_diagram_plan("SO", d, n=3, contract_before_chi="auto")
+w = plan(v)
+```
+
+Key options:
+
+| Option | Applies to | Description |
+|---|---|---|
+| `contract_before_chi` | $SO(n)$ Grood | `False` (paper order: $\chi$ then $B$), `True` ($B$ then $\chi$), or `"auto"` (fewest multiplications; default in layers). |
+| `signed_cap` | $Sp(n)$ | `False` (literal Definition A.2: loop $= +n$, snake $= -I$) or `True` (strict $\mathcal{B}(-n)$ functor: loop $= -n$, snake $= +I$). |
+| `through_order` | All | `"bottom"` (default, matches Fig. 6) or `"top"` (matches Fig. 2a) ordering of non-crossing through-blocks. |
+| `backend` | `nn.Module` | `"algorithm1"` (factorized Kronecker/diagram path) or `"dense"` (explicit $n^l \times n^k$ matrices for verification). |
+
+### 3. Differentiable Layers & Equivariant MLPs
+
+Layer tensors use shape `(batch, channels, n, ..., n)` (unbatched `(channels, n, ..., n)` is also accepted). Biases live in the $G$-invariant subspace $\operatorname{Hom}_G(\mathbb{R}, (\mathbb{R}^n)^{\otimes l})$, spanned by $(0, l)$-diagrams.
+
+```python
+import torch
+from brauer_equivariant import (
+    OrthogonalLinear,
+    SymplecticLinear,
+    SpecialOrthogonalLinear,
+    SymmetricLinear,
+    EquivariantMLP,
+)
+
+x = torch.randn(8, 3, 3, 3)  # batch=8, in_channels=3, k=2, n=3
+
+y_o  = OrthogonalLinear(n=3, k=2, l=2, in_channels=3, out_channels=4)(x)   # (8, 4, 3, 3)
+y_so = SpecialOrthogonalLinear(n=3, k=2, l=1, in_channels=3, out_channels=4)(x)  # (8, 4, 3)
+y_sn = SymmetricLinear(n=3, k=2, l=2, in_channels=3, out_channels=4)(x)    # (8, 4, 3, 3)
+y_sp = SymplecticLinear(n=4, k=2, l=2, in_channels=3, out_channels=4)(
+    torch.randn(8, 3, 4, 4)
+)  # (8, 4, 4, 4)
+
+# Multi-layer network: (R^3)^{⊗2} -> (R^3)^{⊗1} -> R (SO(3)-invariant)
+mlp = EquivariantMLP(group="SO", n=3, orders=[2, 1, 0], channels=[3, 8, 2], bias=True)
+y_inv = mlp(x)  # (8, 2)
+```
+
+### 4. Verification, Reference Matrices & Benchmarking
+
+```python
+from brauer_equivariant import (
+    build_equivariant_matrix,
+    naive_matrix_mult,
+    sample_group_element,
+    apply_group_action,
+    compute_flops,
+    benchmark_diagram,
+)
+
+# Check exact equivariance: f(rho_k(g) x) == rho_l(g) f(x)
+g = sample_group_element("SO", n=3, dtype=torch.float64)
+mlp_d = mlp.double()
+x_d = x.double()
+err = (mlp_d(apply_group_action(g, x_d, 2)) - mlp_d(x_d)).abs().max()
+
+# Compare theoretical FLOPs and CPU wall-clock time
+fl = compute_flops("SO", d, n=3)
+timings = benchmark_diagram("SO", d, n=3, batch_size=16)
+```
+
+---
+
+## Use Cases
+
+- **Geometric & physical modeling ($O(n)$, $SO(n)$):** Equivariant maps over vector fields, inertia/stress/elasticity tensors, moments, and higher-order tensor representations in physics, robotics, and 3D chemistry—including parity-sensitive operations like cross products and pseudoscalars ($SO(n)$ via Levi-Civita $\chi$).
+- **Hamiltonian & phase-space systems ($Sp(2m)$):** Structure-preserving linear operators on position–momentum coordinates $(q_1, p_1, \dots, q_m, p_m)$ and higher-order symplectic tensors (e.g., canonical transformations, linearized Hamiltonian flows).
+- **Relational & higher-order set/graph learning ($S_n$):** Permutation-equivariant linear layers over $k$-order hypergraph/pairwise/node tensors (generalizing Maron et al. / IGN layers via the diagram basis).
+- **Research & verification:** Exact reference implementation for testing diagrammatic algorithms, checking categorical functoriality (loop/snake identities, tensor products), studying contraction ordering in $SO(n)$, and generating ground-truth spanning sets for classical-group equivariant layers.
+- **High-$n$ tensor contractions:** When $n$ is moderately large and $k, l$ are fixed, Algorithm 1 reduces multiplications from $O(n^{l+k})$ to $O(n^{k-1})$ for $O(n)/Sp(n)$ and avoids materializing intractable $n^l \times n^k$ matrices.
+
+---
+
+## Limitations
+
+- **Super-exponential diagram count:** `EquivariantLinear` sums over *all* spanning diagrams: $(k+l-1)!!$ for Brauer diagrams and Bell numbers $B(k+l)$ for $S_n$. For large tensor orders (e.g., $k + l \ge 8$), the number of diagrams quickly becomes the dominant bottleneck rather than any single diagram's cost.
+- **Overparameterization for small $n$:** When $n < k + l - 1$, Brauer and Brauer–Grood spanning sets contain linear dependencies (they are spanning sets, not minimal bases). This matches Pearce-Crump (2022b), so layers remain exact and learnable, but carry redundant parameters.
+- **Dense intermediate & output tensor materialization:** Output tensors are stored densely as $(\mathbb{R}^n)^{\otimes l}$ ($n^l$ entries), even when top-row pairs/blocks make the result sparse (only $n^{l-t}$ distinct non-zero entries).
+- **Small-tensor dispatch overhead:** For small $(n, k, l)$ and small batch sizes (e.g., $n \le 4, k=l=4, B=1$), PyTorch kernel-launch/permute overhead makes Algorithm 1 comparable to or slower than a single BLAS GEMV. Real wall-clock speedups appear once $n$ or batch size grows (e.g., **89–112× faster than dense** at $n=8, k=l=4$ on CPU).
+- **$SO(n)$ factorial limit:** The sparse Levi-Civita operator caches all $n!$ index permutations, currently capped at $n \le 9$ (`9! = 362,880`).
+- **Nonlinearity caveat for $Sp(n)$:** Standard Frobenius norms are *not* $Sp(2m)$-invariant, so `EquivariantMLP` omits norm-gating activations between intermediate $Sp(n)$ layers of order $l > 0$ to preserve exact equivariance (standard `SiLU` is still applied at scalar order $l=0$).
+- **Not yet fused / GPU-benchmarked:** All benchmarks were measured on CPU with eager PyTorch 2.16; custom Triton/CUDA kernels or `torch.compile` fusion could substantially reduce dispatch overhead for small tensors.
+- **Exact equivariance only for classical tensor powers:** Does not cover irreducible-representation (Clebsch–Gordan / spherical-harmonic) decompositions such as `e3nn`, nor general finite/compact Lie groups outside $O(n), Sp(n), SO(n), S_n$.
+
+---
+
+## Selected Benchmarks (CPU, `float32`)
+
+| Experiment | Naive mults | Algo 1 mults | Algo 1 (ms) | Dense (ms) | Speedup vs Dense |
+|---|---:|---:|---:|---:|---:|
+| $O(4)$ $(k=4,l=4)$, batch 32 | 65,536 | 64 | 0.099 | 0.076 | 0.8× |
+| $O(6)$ $(k=4,l=4)$, batch 32 | 1,679,616 | 216 | 0.152 | 0.977 | **6.4×** |
+| $O(8)$ $(k=4,l=4)$, batch 32 | 16,777,216 | 512 | 0.317 | 28.238 | **89.1×** |
+| $O(10)$ $(k=4,l=4)$, batch 32 | 100,000,000 | 1,000 | 0.519 | OOM (>64M) | — |
+| $SO(3)$ $(k=7,l=6,d=1,b=3,s=3)$, batch 16 | 1,594,323 | 35,235 ($\chi$-first) / **837 ($B$-first)** | 1.502 / **0.587** | — | **2.6×** ($B$-first vs $\chi$-first) |
+
+---
+
+## Testing & Verification
+
+```bash
+python -m pytest -v
+python examples/demo_and_benchmark.py
+```
+
+The test suite (**101 tests**) verifies:
+- Diagram enumeration counts (double factorials, Bell/Stirling numbers, $(l+k)\backslash n$) and planarity.
+- All 4 worked examples from Appendices D & E down to exact cycle notation and $\le 3 \times 10^{-16}$ error.
+- Exhaustive dense-matrix parity across 30 `(group, n, k, l)` configurations (including edge cases $k=0, l=0, n=1, s=0, s=n$).
+- Monoidal tensor-product ($\otimes \mapsto$ Kronecker product) and composition functoriality, including the $Sp(n)$ loop/snake sign subtlety.
+- Random-element equivariance, $SO(3)$ anti-equivariance under reflections, symmetry-separation tests, `torch.autograd.gradcheck`, dense-vs-Algorithm-1 gradient parity, and synthetic training convergence.
+
+---
+
+## Project Layout
+
+```
+brauer-equivariant-layers/
+├── brauer_equivariant/
+│   ├── diagrams.py      # PartitionDiagram, Brauer & (l+k)\n generators, planarity, compose, tensor
+│   ├── factor.py        # FACTOR(G, d) -> (sigma_k, d_planar, sigma_l) preserving Sp/SO signs
+│   ├── groups.py        # Symplectic form Omega, Levi-Civita table, group samplers, rho_k(g)
+│   ├── dense.py         # Explicit dense builders E_beta, F_beta, H_alpha, E_pi (reference/naive)
+│   ├── algorithm.py     # PERMUTE, PLANAR-MULT, MATRIX-MULT, CompiledDiagramPlan, einsum baseline
+│   ├── layers.py        # EquivariantLinear, O/Sp/SO/S_n subclasses, EquivariantMLP
+│   └── benchmarks.py    # Exact FLOPs calculators & wall-clock benchmarks
+├── tests/               # 101 pytest checks
+├── examples/
+│   └── demo_and_benchmark.py
+├── pyproject.toml
+├── REVIEW.md            # Technical review & errata for arXiv:2304.14165
+└── README.md
+```
+
+---
+
+## Reference
+
+- Edward Pearce-Crump, *An Algorithm for Computing with Brauer’s Group Equivariant Neural Network Layers*, `arXiv:2304.14165` (2023).
+- Edward Pearce-Crump, *Brauer’s Group Equivariant Neural Networks*, `arXiv:2212.08630` (ICML 2023).
+- Charles Godfrey, Michael G. Rawson, Davis Brown, Henry Kvinge, *Fast Approximation of Similarity Functions with Applications to Permutation Equivariant Networks* (2023).
