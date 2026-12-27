@@ -182,11 +182,12 @@ python -m pytest -v
 python examples/demo_and_benchmark.py
 ```
 
-Or run the one-click interactive benchmark notebook in **Google Colab** (auto-selects **CUDA** GPU when available, falling back cleanly to **CPU**):
+Or run either one-click interactive notebook in **Google Colab** (both auto-select **CUDA** GPU when available and fall back cleanly to **CPU**):
 
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/DSamuelHodge/brauer-equivariant-layers/blob/main/notebooks/benchmarks.ipynb)
+- **Benchmarks:** [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/DSamuelHodge/brauer-equivariant-layers/blob/main/notebooks/benchmarks.ipynb) — [notebooks/benchmarks.ipynb](notebooks/benchmarks.ipynb)
+- **Training vs Plain MLP:** [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/DSamuelHodge/brauer-equivariant-layers/blob/main/notebooks/training_comparison.ipynb) — [notebooks/training_comparison.ipynb](notebooks/training_comparison.ipynb)
 
-- [notebooks/benchmarks.ipynb](notebooks/benchmarks.ipynb) — locally, install with `pip install -e ".[notebook]"` for matplotlib plots. *(Note: if the repo is private, authorize GitHub with "Include private repos" in Colab.)*
+Locally, install with `pip install -e ".[notebook]"` for matplotlib plots. *(Note: if the repo is private, authorize GitHub with "Include private repos" in Colab.)*
 
 The test suite (**101 tests**) verifies:
 - Diagram enumeration counts (double factorials, Bell/Stirling numbers, $(l+k)\backslash n$) and planarity.
@@ -211,9 +212,11 @@ brauer-equivariant-layers/
 │   └── benchmarks.py    # Exact FLOPs calculators & wall-clock benchmarks
 ├── tests/               # 101 pytest checks
 ├── examples/
-│   └── demo_and_benchmark.py
+│   ├── demo_and_benchmark.py
+│   └── train_comparison.py
 ├── notebooks/
-│   └── benchmarks.ipynb # Interactive CPU/CUDA benchmark notebook with plots
+│   ├── benchmarks.ipynb          # Interactive CPU/CUDA benchmark notebook with plots
+│   └── training_comparison.ipynb # One-click Colab training vs Plain MLP notebook
 ├── pyproject.toml
 ├── REVIEW.md            # Technical review & errata for arXiv:2304.14165
 └── README.md
