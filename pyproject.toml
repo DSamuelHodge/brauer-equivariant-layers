@@ -1,0 +1,22 @@
+[project]
+name = "brauer-equivariant"
+version = "0.1.0"
+description = "PyTorch implementation of Pearce-Crump's algorithm for Brauer's group equivariant neural network layers (O(n), Sp(n), SO(n), S_n)"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.0",
+    "numpy>=1.24",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0",
+]
+
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["brauer_equivariant*"]

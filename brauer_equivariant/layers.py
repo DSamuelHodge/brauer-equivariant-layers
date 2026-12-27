@@ -1,0 +1,391 @@
+"""Differentiable PyTorch nn.Module layers for Brauer's group equivariant networks.
+
+Supports learnable linear maps:
+    (R^n)^{⊗k} ⊗ R^{C_in}  --->  (R^n)^{⊗l} ⊗ R^{C_out}
+equivariant to G in {O(n), Sp(n), SO(n), S_n}, with:
+- Batch and channel dimensions: input shape (B, C_in, n, ..., n) -> (B, C_out, n, ..., n)
+- Optional G-equivariant bias (parameterized in the G-invariant subspace Hom_G(R, (R^n)^{⊗l}))
+- Choice of backend: "algorithm1" (Pearce-Crump Kronecker/diagram algorithm) or "dense"
+- Optional SO(n) optimization: contract_before_chi in {False, True, "auto"}
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Literal
+
+import torch
+import torch.nn as nn
+
+from .algorithm import CompiledDiagramPlan, compile_diagram_plan
+from .dense import build_equivariant_matrix
+from .diagrams import Group, PartitionDiagram, generate_diagrams
+
+
+class EquivariantLinear(nn.Module):
+    """General G-equivariant linear layer between tensor power spaces of R^n.
+
+    Input shape:  ``(B, in_channels, n, ..., n)`` with ``k`` trailing dims of size ``n``.
+    Output shape: ``(B, out_channels, n, ..., n)`` with ``l`` trailing dims of size ``n``.
+
+    (If an unbatched tensor of shape ``(in_channels, n, ..., n)`` is passed, it is
+    handled cleanly and returned with shape ``(out_channels, n, ..., n)``.)
+    """
+
+    def __init__(
+        self,
+        group: str | Group,
+        n: int,
+        k: int,
+        l: int,
+        in_channels: int = 1,
+        out_channels: int = 1,
+        bias: bool = True,
+        backend: Literal["algorithm1", "dense"] = "algorithm1",
+        signed_cap: bool = False,
+        contract_before_chi: bool | Literal["auto"] = "auto",
+        diagrams: list[PartitionDiagram] | None = None,
+    ) -> None:
+        super().__init__()
+        self.group = Group.parse(group)
+        self.n = int(n)
+        self.k = int(k)
+        self.l = int(l)
+        self.in_channels = int(in_channels)
+        self.out_channels = int(out_channels)
+        self.backend = backend
+        self.signed_cap = signed_cap
+        self.contract_before_chi = contract_before_chi
+
+        if diagrams is None:
+            diagrams = generate_diagrams(self.group, self.k, self.l, self.n)
+        self.diagrams: list[PartitionDiagram] = diagrams
+        self.num_basis = len(self.diagrams)
+
+        # Pre-compile Algorithm 1 plans (independent of batch/channel dims)
+        self._plans: list[CompiledDiagramPlan] = [
+            compile_diagram_plan(
+                self.group,
+                d,
+                self.n,
+                signed_cap=self.signed_cap,
+                contract_before_chi=self.contract_before_chi,
+                precompute_chi=(backend == "algorithm1"),
+            )
+            for d in self.diagrams
+        ]
+
+        # Learnable coefficients over the diagram spanning/basis set
+        if self.num_basis > 0:
+            self.weight = nn.Parameter(
+                torch.empty(self.out_channels, self.in_channels, self.num_basis)
+            )
+        else:
+            # No equivariant maps exist (e.g., O(n) with odd k + l); layer outputs zeros.
+            self.register_parameter("weight", None)
+
+        # Optional G-equivariant bias lives in Hom_G(R, (R^n)^{⊗l}), spanned by (0, l)-diagrams.
+        if bias:
+            self.bias_diagrams = generate_diagrams(self.group, 0, self.l, self.n)
+            self.num_bias_basis = len(self.bias_diagrams)
+            self._bias_plans: list[CompiledDiagramPlan] = [
+                compile_diagram_plan(
+                    self.group,
+                    d,
+                    self.n,
+                    signed_cap=self.signed_cap,
+                    contract_before_chi=self.contract_before_chi,
+                    precompute_chi=(backend == "algorithm1"),
+                )
+                for d in self.bias_diagrams
+            ]
+            if self.num_bias_basis > 0:
+                self.bias_weight = nn.Parameter(
+                    torch.zeros(self.out_channels, self.num_bias_basis)
+                )
+            else:
+                self.register_parameter("bias_weight", None)
+        else:
+            self.bias_diagrams = []
+            self.num_bias_basis = 0
+            self._bias_plans = []
+            self.register_parameter("bias_weight", None)
+
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        if self.weight is not None:
+            # Scale by 1 / sqrt(in_channels * num_basis * n^{max(k-1, 0)}) to keep variance controlled
+            fan_in = max(1, self.in_channels * self.num_basis * (self.n ** max(0, self.k - 1)))
+            std = 1.0 / math.sqrt(fan_in)
+            nn.init.normal_(self.weight, mean=0.0, std=std)
+        if self.bias_weight is not None:
+            nn.init.zeros_(self.bias_weight)
+
+    def _forward_algorithm1(self, x: torch.Tensor) -> torch.Tensor:
+        """Apply all diagram basis elements using Pearce-Crump's Algorithm 1."""
+        prefix_shape = x.shape[: x.ndim - self.k - 1]  # () or (B,)
+        # Apply each diagram plan to x (shape: prefix + (in_channels,) + (n,)*k)
+        # -> basis_outs: (num_basis, *prefix, in_channels, n, ..., n)
+        basis_outs = torch.stack([plan(x) for plan in self._plans], dim=0)
+        # Combine across in_channels and num_basis with self.weight: (out_c, in_c, num_basis)
+        if prefix_shape:
+            # basis_outs: (D, B, C_in, ...) -> out: (B, C_out, ...)
+            out = torch.einsum("ocd,bcd...->bo...", self.weight, basis_outs.movedim(0, 2))
+        else:
+            # basis_outs: (D, C_in, ...) -> out: (C_out, ...)
+            out = torch.einsum("ocd,cd...->o...", self.weight, basis_outs.movedim(0, 1))
+        return out
+
+    def _forward_dense(self, x: torch.Tensor) -> torch.Tensor:
+        """Apply the combined dense matrix (naive baseline for comparison)."""
+        prefix_shape = x.shape[: x.ndim - self.k - 1]
+        mats = torch.stack(
+            [
+                build_equivariant_matrix(
+                    self.group,
+                    d,
+                    self.n,
+                    device=x.device,
+                    dtype=x.dtype,
+                    signed_cap=self.signed_cap,
+                )
+                for d in self.diagrams
+            ],
+            dim=0,
+        )  # (num_basis, n**l, n**k)
+        # Combined weight matrix: (out_c, in_c, n**l, n**k)
+        x_flat = x.reshape(*prefix_shape, self.in_channels, self.n**self.k)
+        # Apply mats then weight
+        bx = torch.einsum("bij,...cj->...cbi", mats, x_flat)
+        out_flat = torch.einsum("ocb,...cbi->...oi", self.weight, bx)
+        return out_flat.reshape(*prefix_shape, self.out_channels, *((self.n,) * self.l))
+
+    def _compute_bias(self, device: torch.device, dtype: torch.dtype) -> torch.Tensor | None:
+        if self.bias_weight is None:
+            return None
+        one = torch.ones((), device=device, dtype=dtype)
+        basis_tensors = torch.stack([plan(one) for plan in self._bias_plans], dim=0)
+        # basis_tensors: (num_bias_basis, n, ..., n)
+        return torch.einsum("ob,b...->o...", self.bias_weight, basis_tensors)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        expected_min_ndim = self.k + 1
+        if x.ndim < expected_min_ndim:
+            raise ValueError(
+                f"Expected input with at least {expected_min_ndim} dims "
+                f"(in_channels + k={self.k} tensor axes), got shape {tuple(x.shape)}."
+            )
+        if x.shape[x.ndim - self.k - 1] != self.in_channels:
+            raise ValueError(
+                f"Expected in_channels={self.in_channels} at dim {x.ndim - self.k - 1}, "
+                f"got {x.shape[x.ndim - self.k - 1]}."
+            )
+        if self.k > 0 and x.shape[-self.k :] != (self.n,) * self.k:
+            raise ValueError(
+                f"Expected trailing tensor shape {(self.n,) * self.k}, "
+                f"got {tuple(x.shape[-self.k:])}."
+            )
+
+        prefix_shape = x.shape[: x.ndim - self.k - 1]
+        if self.weight is None:
+            out = x.new_zeros(*prefix_shape, self.out_channels, *((self.n,) * self.l))
+        elif self.backend == "algorithm1":
+            out = self._forward_algorithm1(x)
+        elif self.backend == "dense":
+            out = self._forward_dense(x)
+        else:
+            raise ValueError(f"Unknown backend {self.backend!r}.")
+
+        bias = self._compute_bias(device=x.device, dtype=x.dtype)
+        if bias is not None:
+            if prefix_shape:
+                out = out + bias.unsqueeze(0)
+            else:
+                out = out + bias
+        return out
+
+    def extra_repr(self) -> str:
+        return (
+            f"group={self.group.value}, n={self.n}, k={self.k}, l={self.l}, "
+            f"in_channels={self.in_channels}, out_channels={self.out_channels}, "
+            f"num_basis={self.num_basis}, bias={self.bias_weight is not None}, "
+            f"backend={self.backend!r}"
+        )
+
+
+class OrthogonalLinear(EquivariantLinear):
+    """O(n)-equivariant linear layer using Brauer diagrams."""
+
+    def __init__(
+        self,
+        n: int,
+        k: int,
+        l: int,
+        in_channels: int = 1,
+        out_channels: int = 1,
+        bias: bool = True,
+        backend: Literal["algorithm1", "dense"] = "algorithm1",
+    ) -> None:
+        super().__init__(
+            group=Group.O,
+            n=n,
+            k=k,
+            l=l,
+            in_channels=in_channels,
+            out_channels=out_channels,
+            bias=bias,
+            backend=backend,
+        )
+
+
+class SymplecticLinear(EquivariantLinear):
+    """Sp(n)-equivariant linear layer (even n >= 2) using Brauer diagrams."""
+
+    def __init__(
+        self,
+        n: int,
+        k: int,
+        l: int,
+        in_channels: int = 1,
+        out_channels: int = 1,
+        bias: bool = True,
+        backend: Literal["algorithm1", "dense"] = "algorithm1",
+        signed_cap: bool = False,
+    ) -> None:
+        super().__init__(
+            group=Group.SP,
+            n=n,
+            k=k,
+            l=l,
+            in_channels=in_channels,
+            out_channels=out_channels,
+            bias=bias,
+            backend=backend,
+            signed_cap=signed_cap,
+        )
+
+
+class SpecialOrthogonalLinear(EquivariantLinear):
+    """SO(n)-equivariant linear layer using Brauer and (l+k)\\n-diagrams."""
+
+    def __init__(
+        self,
+        n: int,
+        k: int,
+        l: int,
+        in_channels: int = 1,
+        out_channels: int = 1,
+        bias: bool = True,
+        backend: Literal["algorithm1", "dense"] = "algorithm1",
+        contract_before_chi: bool | Literal["auto"] = "auto",
+    ) -> None:
+        super().__init__(
+            group=Group.SO,
+            n=n,
+            k=k,
+            l=l,
+            in_channels=in_channels,
+            out_channels=out_channels,
+            bias=bias,
+            backend=backend,
+            contract_before_chi=contract_before_chi,
+        )
+
+
+class SymmetricLinear(EquivariantLinear):
+    """S_n-equivariant linear layer using partition diagrams (<= n blocks)."""
+
+    def __init__(
+        self,
+        n: int,
+        k: int,
+        l: int,
+        in_channels: int = 1,
+        out_channels: int = 1,
+        bias: bool = True,
+        backend: Literal["algorithm1", "dense"] = "algorithm1",
+    ) -> None:
+        super().__init__(
+            group=Group.SN,
+            n=n,
+            k=k,
+            l=l,
+            in_channels=in_channels,
+            out_channels=out_channels,
+            bias=bias,
+            backend=backend,
+        )
+
+
+class EquivariantTensorNormActivation(nn.Module):
+    """G-equivariant activation for O(n)/SO(n) tensor powers: scales each tensor by sigma(||t|| + b).
+
+    Note: for k = 0 (scalar invariant features), applies standard SiLU directly.
+    For Sp(n), standard Frobenius norm is NOT Sp(n)-invariant; use a symplectic bilinear
+    invariant (e.g., pair contraction) to gate scalars instead.
+    """
+
+    def __init__(self, k: int, channels: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.k = k
+        self.eps = eps
+        self.bias = nn.Parameter(torch.zeros(channels))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.k == 0:
+            return torch.nn.functional.silu(x + self.bias.view((1,) * (x.ndim - 1) + (-1,)))
+        dims = tuple(range(x.ndim - self.k, x.ndim))
+        norm = torch.sqrt((x * x).sum(dim=dims, keepdim=True) + self.eps)
+        b_shape = [1] * x.ndim
+        b_shape[x.ndim - self.k - 1] = -1
+        gate = torch.sigmoid(norm + self.bias.reshape(b_shape))
+        return x * gate
+
+
+class EquivariantMLP(nn.Module):
+    """Simple multi-layer G-equivariant neural network over tensor power orders."""
+
+    def __init__(
+        self,
+        group: str | Group,
+        n: int,
+        orders: list[int],
+        channels: list[int],
+        bias: bool = True,
+        backend: Literal["algorithm1", "dense"] = "algorithm1",
+    ) -> None:
+        super().__init__()
+        if len(orders) != len(channels) or len(orders) < 2:
+            raise ValueError("orders and channels must have matching length >= 2.")
+        self.group = Group.parse(group)
+        layers: list[nn.Module] = []
+        for idx in range(len(orders) - 1):
+            k_in, l_out = orders[idx], orders[idx + 1]
+            c_in, c_out = channels[idx], channels[idx + 1]
+            layers.append(
+                EquivariantLinear(
+                    group=self.group,
+                    n=n,
+                    k=k_in,
+                    l=l_out,
+                    in_channels=c_in,
+                    out_channels=c_out,
+                    bias=bias,
+                    backend=backend,
+                )
+            )
+            if idx < len(orders) - 2:
+                if self.group == Group.SN:
+                    layers.append(nn.SiLU())
+                elif self.group in (Group.O, Group.SO):
+                    layers.append(EquivariantTensorNormActivation(k=l_out, channels=c_out))
+                elif self.group == Group.SP and l_out == 0:
+                    layers.append(nn.SiLU())
+                else:
+                    # Preserve exact Sp(n) equivariance when intermediate order > 0
+                    pass
+        self.net = nn.Sequential(*layers)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.net(x)

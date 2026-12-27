@@ -1,0 +1,105 @@
+"""PyTorch implementation of Pearce-Crump's algorithm for Brauer's group equivariant layers.
+
+Reference:
+    Edward Pearce-Crump, "An Algorithm for Computing with Brauer's Group Equivariant
+    Neural Network Layers", arXiv:2304.14165 (2023).
+"""
+
+from .algorithm import (
+    CompiledDiagramPlan,
+    compile_diagram_plan,
+    estimate_so_flops,
+    matrix_mult,
+    matrix_mult_einsum,
+    permute,
+    planar_mult,
+)
+from .benchmarks import FlopsComparison, benchmark_diagram, compute_flops
+from .dense import (
+    build_equivariant_matrix,
+    build_grood_matrix,
+    build_partition_matrix,
+    build_symplectic_matrix,
+    naive_matrix_mult,
+)
+from .diagrams import (
+    Group,
+    PartitionDiagram,
+    double_factorial,
+    generate_brauer_diagrams,
+    generate_diagrams,
+    generate_grood_diagrams,
+    generate_partition_diagrams,
+)
+from .factor import (
+    PlanarFactorization,
+    factor,
+    format_perm_cycles,
+    inverse_perm,
+    perm_to_cycles,
+    perm_to_diagram,
+)
+from .groups import (
+    apply_group_action,
+    levi_civita_indices,
+    sample_group_element,
+    symplectic_form,
+)
+from .layers import (
+    EquivariantLinear,
+    EquivariantMLP,
+    EquivariantTensorNormActivation,
+    OrthogonalLinear,
+    SpecialOrthogonalLinear,
+    SymmetricLinear,
+    SymplecticLinear,
+)
+
+__all__ = [
+    # Diagrams & groups
+    "Group",
+    "PartitionDiagram",
+    "double_factorial",
+    "generate_brauer_diagrams",
+    "generate_grood_diagrams",
+    "generate_partition_diagrams",
+    "generate_diagrams",
+    # Factorization
+    "PlanarFactorization",
+    "factor",
+    "inverse_perm",
+    "perm_to_cycles",
+    "format_perm_cycles",
+    "perm_to_diagram",
+    # Core Algorithm 1
+    "permute",
+    "planar_mult",
+    "matrix_mult",
+    "matrix_mult_einsum",
+    "compile_diagram_plan",
+    "CompiledDiagramPlan",
+    "estimate_so_flops",
+    # Dense reference
+    "build_partition_matrix",
+    "build_symplectic_matrix",
+    "build_grood_matrix",
+    "build_equivariant_matrix",
+    "naive_matrix_mult",
+    # Group utilities
+    "symplectic_form",
+    "levi_civita_indices",
+    "sample_group_element",
+    "apply_group_action",
+    # PyTorch nn.Module layers
+    "EquivariantLinear",
+    "OrthogonalLinear",
+    "SymplecticLinear",
+    "SpecialOrthogonalLinear",
+    "SymmetricLinear",
+    "EquivariantTensorNormActivation",
+    "EquivariantMLP",
+    # Benchmarks
+    "FlopsComparison",
+    "compute_flops",
+    "benchmark_diagram",
+]

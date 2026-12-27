@@ -1,0 +1,30 @@
+# Python / Packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Testing / tooling
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Third-party downloaded paper artifacts
+papers/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
