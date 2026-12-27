@@ -64,7 +64,8 @@ Every mathematical claim is tagged **Proved** (established here by direct algebr
 | P4 | Exact analytical Gram formulas for $O(n), Sp(2m), S_n$ | **Proved** | §5.1 |
 | E1 | Errata table (10 typos / implicit conventions in `arXiv:2304.14165`) | Audited against source | Appendix A |
 | N1 | CPU scaling, $Sp(4)$ HNN/Dir, $SO(3)$ chiral forces, `Safe-SVD`, sparse outputs | **Numerical** (CPU) | §6 |
-| O1 | GPU (`T4`) `torch.compile(inductor)` speedup and $n > 9$ $SO(n)$ $\chi$ | **Open** | §7 |
+| N2 | Tesla T4 GPU reduced-basis, sparse-output & `torch.compile(inductor)` timings | **Numerical** (CUDA T4) | §6.4 |
+| O1 | `benchmarks.ipynb` T4 scaling table, custom fused kernels, and $n > 9$ $SO(n)$ $\chi$ | **Open** | §7 |
 
 **Organization.** §2 fixes global conventions, vertex indexing, and gauge choices. §3 illustrates the core pivot through the single-diagram factorization view. §4 proves Propositions 1–3 (sign hygiene, contraction order, and symplectic gating). §5 develops `Safe-SVD` vs standard SVD, analytical Gram reduction (Proposition 4), and sparse top-pair outputs. §6 reports empirical results probing each failure mode. §7 records scope, limitations, and open problems; §8 concludes. Appendix A lists the verified errata in `arXiv:2304.14165`.
 
@@ -209,7 +210,7 @@ Setting `sparse_output=True` on `planar_mult`, `CompiledDiagramPlan`, or `matrix
 
 ## 6. Empirical Results
 
-All numbers below are **Numerical** evidence measured on CPU with PyTorch `2.16.0+cpu` (`float32` unless noted; no local GPU was present). Verification and plotting scripts live in `examples/` and `notebooks/`.
+All numbers below are **Numerical** evidence measured on CPU with PyTorch `2.16.0+cpu` (`float32` unless noted), with Direction #2 GPU comparisons (§6.4) additionally measured on a Google Colab Tesla T4 (`PyTorch 2.14.1+cu130`). Verification and plotting scripts live in `examples/` and `notebooks/`.
 
 ### 6.1 Exactness, Worked Examples, and Test Suite
 
@@ -265,24 +266,44 @@ From `examples/physics_benchmarks.py` and `notebooks/physics_benchmarks.ipynb` (
 
 Retaining an order-2 hidden layer (`[2, 2, 1]`) gives the norm gate access to $\|u \otimes v\|_F$ rather than only $\|u \times v\|$, cutting saturated cross-product MSE by 4.0× over `[2, 1, 1]` and 6.5× (ID) / 7.8× ($g$-OOD) over a 2,979-param MLP. On Biot-Savart from raw `[r ⊗ r, r ⊗ v]`, `O(3)` outputs identically zero because no $(2, 1)$-Brauer diagrams exist.
 
-### 6.4 Basis Reduction (`Safe-SVD` vs `SVD`), Sparse Top-Pairs, and `torch.compile`
+### 6.4 Basis Reduction (`Safe-SVD` vs `SVD`), Sparse Top-Pairs, and `torch.compile` (CPU vs Tesla T4)
 
-From `examples/bench_direction2.py` and `notebooks/basis_sparse_compile.ipynb` (`float64` basis reduction; `float32` latency):
+From `examples/bench_direction2.py` and `notebooks/basis_sparse_compile.ipynb`, measured both locally on CPU (`PyTorch 2.16.0+cpu`) and on a Google Colab **Tesla T4** (`PyTorch 2.14.1+cu130`). `reduce_diagram_basis` runs on CPU by default and yields identical ranks and backward safety in both environments (`Repeated/zero SV backward finite: standard=False | safe_svd=True`).
 
-| Layer | Full $D$ | Minimal $r$ | Param Cut | Full (ms) | Reduced (ms) | Speedup |
-|---|---:|---:|---:|---:|---:|---:|
-| `O(2) (3,3)` | 15 | 10 | 33.3% | 1.613 | 1.220 | **1.32×** |
-| `O(2) (4,4)` | 105 | 35 | **66.7%** | 13.046 | 4.373 | **2.98×** |
-| `O(3) (4,4)` | 105 | 91 | 13.3% | — | — | — |
-| `Sp(2) (2,2)` | 3 | 2 | 33.3% | — | — | — |
-| `Sp(2) (3,3)` | 15 | 5 | **66.7%** | 3.001 | 1.319 | **2.27×** |
-| `SO(2) (2,2)` | 9 | 6 | 33.3% | 1.418 | 1.065 | **1.33×** |
+| Layer | Full $D$ | Minimal $r$ | Param Cut | CPU Full → Red. (Speedup) | T4 Full → Red. (Speedup) |
+|---|---:|---:|---:|---:|---:|
+| `O(2) (3,3)` | 15 | 10 | 33.3% | 1.613 → 1.220 ms (**1.32×**) | 2.198 → 1.772 ms (**1.24×**) |
+| `O(2) (4,4)` | 105 | 35 | **66.7%** | 13.046 → 4.373 ms (**2.98×**) | 25.556 → 5.868 ms (**4.36×**) |
+| `O(3) (4,4)` | 105 | 91 | 13.3% | — | — |
+| `Sp(2) (2,2)` | 3 | 2 | 33.3% | — | — |
+| `Sp(2) (3,3)` | 15 | 5 | **66.7%** | 3.001 → 1.319 ms (**2.27×**) | 15.358 → 5.359 ms (**2.87×**) |
+| `SO(2) (2,2)` | 9 | 6 | 33.3% | 1.418 → 1.065 ms (**1.33×**) | 3.275 → 1.298 ms (**2.52×**) |
+
+Notice that on the Tesla T4, cutting redundant diagrams delivers **super-linear** speedups on `O(2) (4,4)` (**4.36×** for a 3.00× diagram reduction) because eliminating 70 tiny GPU diagram evaluations removes launch and synchronization overhead along with FLOPs. On small $n$, eager CPU can still outpace eager T4 for the same launch-bound reason.
 
 - **Degenerate-spectrum backward:** On `diag(2, 2, 0)`, `standard_svd` produces `NaN` gradients; `safe_svd` returns strictly finite gradients.
-- **Extreme `float32` scaling (`1e+22`, `1e-22`):** Both `standard_svd` and `safe_svd` achieved `0.00e+00` relative reconstruction error on PyTorch 2.16 CPU (LAPACK handles scaling internally in this build).
+- **Extreme `float32` scaling (`1e+22`, `1e-22`):** Both `standard_svd` and `safe_svd` achieved `0.00e+00` relative reconstruction error on both CPU (`2.16.0`) and Colab (`2.14.1`).
 - **Gram `eigh` precision hazard (caught during testing):** When an early draft mistakenly triggered the `gram_eigh` fallback, squaring $M$ produced 34 spurious singular values in $[2.18 \times 10^{-8}, 2.04 \times 10^{-7}]$ on `O(2) (4,4)`, inflating detected rank from 35 to 69 under a `float64` `eps` threshold.
-- **Sparse top-pair outputs** (`k=2, l=6, t=3, batch=8`): at $n = 4, 6, 8, 10$, core size stays **32 B** while dense outputs grow from 131 KB to 32.0 MB (**4,096× to 1,000,000×** memory reduction; **6.9× to 135.8×** speedup).
-- **`torch.compile`** (`O(6) (2,2), C=4->4, B=32`, Windows CPU): `eager` `0.551 ms`; `aot_eager` `1.238 ms` (`0.45×`); `inductor` unavailable locally (`cl` compiler not found).
+- **Sparse top-pair outputs** (`k=2, l=6, t=3, batch=8`): core size stays **32 B** while dense outputs grow from 131 KB to 32.0 MB (**4,096× to 1,000,000×** memory reduction):
+
+| $n$ | Mem Ratio | CPU Dense → Sparse (Speedup) | T4 Dense → Sparse (Speedup) |
+|---:|---:|---:|---:|
+| 4 | 4,096× | 0.167 → 0.024 ms (**6.9×**) | 1.192 → 0.359 ms (**3.3×**) |
+| 6 | 46,656× | 0.230 → 0.024 ms (**9.7×**) | 0.487 → 0.079 ms (**6.2×**) |
+| 8 | 262,144× | 0.888 → 0.028 ms (**31.7×**) | 0.345 → 0.076 ms (**4.5×**) |
+| 10 | **1,000,000×** | 4.034 → 0.030 ms (**135.8×**) | 0.624 → 0.030 ms (**20.5×**) |
+
+  High T4 memory bandwidth narrows the dense-vs-sparse latency ratio at $n = 10$ (0.624 ms vs 4.034 ms on CPU), while preserving the exact **1,000,000×** VRAM savings.
+
+- **`torch.compile`** (`O(6) (2,2), C=4->4, B=32`):
+
+| Backend | Windows CPU (`2.16.0+cpu`) | Tesla T4 (`2.14.1+cu130`) |
+|---|---|---|
+| `eager` | `0.551 ms` | `0.518 ms` |
+| `inductor` | unavailable (`cl` compiler not found) | **`0.222 ms` (`2.34×`)** |
+| `aot_eager` | `1.238 ms` (`0.45×`) | `1.184 ms` (`0.44×`) |
+
+  `aot_eager` slows down on both devices, confirming that kernel fusion in `inductor`—not Dynamo graph capture alone—drives the **2.34×** T4 speedup (despite a T4 SM-count warning disabling `max_autotune_gemm`).
 
 ---
 
@@ -290,7 +311,7 @@ From `examples/bench_direction2.py` and `notebooks/basis_sparse_compile.ipynb` (
 
 - **Super-exponential diagram count.** Even after minimal-basis reduction, the dimension of $\mathrm{Hom}_G((\mathbb{R}^n)^{\otimes k}, (\mathbb{R}^n)^{\otimes l})$ grows super-exponentially in $k + l$, limiting practical layers to modest tensor orders.
 - **Levi-Civita cache ceiling.** Precomputing all $n!$ permutations in `levi_civita_indices` is currently capped at $n \le 9$ (`9! = 362,880`).
-- **Missing GPU timing tables (Open).** `notebooks/benchmarks.ipynb` has been verified to detect CUDA on a Google Colab Tesla T4 (`14.56 GB VRAM`), but T4 wall-clock timings and `torch.compile(backend="inductor")` benchmarks for `notebooks/basis_sparse_compile.ipynb` have not yet been recorded.
+- **Remaining GPU / kernel items (Open).** Direction #2 T4 timings (`torch.compile(inductor)`, reduced-basis, and sparse top-pairs) are now recorded in §6.4; however, the single-diagram scaling table from `notebooks/benchmarks.ipynb` on Tesla T4 and custom fused Triton/CUDA kernels for small eager tensors remain open.
 - **Small-tensor dispatch overhead (Open).** For $n \le 4$ and small batch sizes, eager PyTorch kernel-launch overhead negates Algorithm 1's asymptotic FLOP advantage; fused Triton/CUDA kernels remain unimplemented.
 - **Symplectic activation completeness (Open).** We do not characterize whether Gram-matrix multiplicative gating is universally approximating over all smooth $Sp(2m)$-equivariant maps on $(\mathbb{R}^{2m})^{\otimes k}$ for arbitrary $k$ and $C$.
 - **Exactness scope.** The library targets classical tensor-power equivariance only, not irreducible-representation (Clebsch–Gordan / spherical-harmonic) decompositions.
