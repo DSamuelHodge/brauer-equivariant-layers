@@ -18,6 +18,7 @@ import torch
 import torch.nn as nn
 
 from .algorithm import CompiledDiagramPlan, compile_diagram_plan
+from .basis import ReductionMethod, reduce_diagram_basis
 from .dense import build_equivariant_matrix
 from .diagrams import Group, PartitionDiagram, generate_diagrams
 
@@ -45,6 +46,7 @@ class EquivariantLinear(nn.Module):
         signed_cap: bool = False,
         contract_before_chi: bool | Literal["auto"] = "auto",
         diagrams: list[PartitionDiagram] | None = None,
+        reduce_basis: bool | ReductionMethod = False,
     ) -> None:
         super().__init__()
         self.group = Group.parse(group)
@@ -59,6 +61,21 @@ class EquivariantLinear(nn.Module):
 
         if diagrams is None:
             diagrams = generate_diagrams(self.group, self.k, self.l, self.n)
+        self.full_num_basis = len(diagrams)
+        self.basis_reduction = None
+        if reduce_basis:
+            method: ReductionMethod = "safe_svd" if reduce_basis is True else reduce_basis
+            reduction = reduce_diagram_basis(
+                self.group,
+                self.k,
+                self.l,
+                self.n,
+                method=method,
+                signed_cap=self.signed_cap,
+                diagrams=diagrams,
+            )
+            self.basis_reduction = reduction
+            diagrams = list(reduction.selected_diagrams)
         self.diagrams: list[PartitionDiagram] = diagrams
         self.num_basis = len(self.diagrams)
 

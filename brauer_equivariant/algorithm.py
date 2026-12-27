@@ -265,6 +265,132 @@ def _should_contract_before_chi(
     return bool(contract_before_chi)
 
 
+@dataclass(frozen=True)
+class SparseTopPairOutput:
+    """Compact output of ``planar_mult`` / ``matrix_mult`` without expanding top pairs/blocks.
+
+    Stores only the ``core`` tensor of shape ``prefix + (n,)*num_free_axes``, avoiding
+    the ``n^t`` (Brauer) or ``n^{sum(|T_i|-1)}`` (S_n) dense allocation of top-row
+    diagonal/symplectic pairs until explicitly requested via :meth:`to_dense`.
+    """
+
+    group: Group
+    n: int
+    l: int
+    prefix_ndim: int
+    core: torch.Tensor
+    sigma_l: tuple[int, ...]
+    num_top_pairs: int = 0
+    through_upper_sizes: tuple[int, ...] = ()
+    top_block_sizes: tuple[int, ...] = ()
+
+    @property
+    def num_free_axes(self) -> int:
+        return self.core.ndim - self.prefix_ndim
+
+    @property
+    def dense_shape(self) -> tuple[int, ...]:
+        return self.core.shape[: self.prefix_ndim] + (self.n,) * self.l
+
+    @property
+    def core_bytes(self) -> int:
+        return self.core.numel() * self.core.element_size()
+
+    @property
+    def dense_bytes(self) -> int:
+        prefix_elems = 1
+        for dim in self.core.shape[: self.prefix_ndim]:
+            prefix_elems *= dim
+        return prefix_elems * (self.n ** self.l) * self.core.element_size()
+
+    @property
+    def compression_ratio(self) -> float:
+        return self.dense_bytes / max(1, self.core_bytes)
+
+    def to_dense(self) -> torch.Tensor:
+        """Materialize the full ``prefix + (n,)*l`` dense output tensor."""
+        w = self.core
+        if self.group in (Group.O, Group.SO):
+            for _ in range(self.num_top_pairs):
+                w = _prepend_top_pair_ortho(w, self.prefix_ndim, self.n)
+        elif self.group == Group.SP:
+            for _ in range(self.num_top_pairs):
+                w = _prepend_top_pair_symp(w, self.prefix_ndim, self.n)
+        elif self.group == Group.SN:
+            # Embed upper multi-diagonals for through-blocks (if any |D_i^U| > 1)
+            if any(m > 1 for m in self.through_upper_sizes):
+                d = len(self.through_upper_sizes)
+                total_u = sum(self.through_upper_sizes)
+                prefix_shape = w.shape[: self.prefix_ndim]
+                out = w.new_zeros(prefix_shape + (self.n,) * total_u)
+                base_idx = torch.arange(self.n, device=w.device)
+                scatter_idx: list[torch.Tensor] = []
+                for i, m in enumerate(self.through_upper_sizes):
+                    shape = [1] * d
+                    shape[i] = self.n
+                    idx_i = base_idx.reshape(shape)
+                    scatter_idx.extend([idx_i] * m)
+                out[(Ellipsis,) + tuple(scatter_idx)] = w
+                w = out
+            for sz in reversed(self.top_block_sizes):
+                w = _prepend_top_block_sn(w, self.prefix_ndim, sz, self.n)
+        else:
+            raise ValueError(f"Unsupported group: {self.group}")
+        return permute(w, self.sigma_l, k=self.l)
+
+    def inner_product(self, target_dense: torch.Tensor) -> torch.Tensor:
+        """Compute exact Frobenius inner product ``<self.to_dense(), target_dense>``
+        per prefix element WITHOUT materializing the dense output tensor.
+        """
+        if target_dense.shape != self.dense_shape:
+            raise ValueError(
+                f"Expected target shape {self.dense_shape}, got {tuple(target_dense.shape)}."
+            )
+        # Invert output permutation sigma_l on target so axes match planar order
+        inv_sigma_l = [0] * self.l
+        for pos, src in enumerate(self.sigma_l):
+            inv_sigma_l[src] = pos
+        t = permute(target_dense, inv_sigma_l, k=self.l)
+
+        if self.group in (Group.O, Group.SO):
+            for _ in range(self.num_top_pairs):
+                t = _contract_bottom_pair_ortho(t, self.prefix_ndim, self.prefix_ndim + 1)
+        elif self.group == Group.SP:
+            for _ in range(self.num_top_pairs):
+                t = _contract_bottom_pair_symp(t, self.prefix_ndim, self.prefix_ndim + 1, sign=1.0)
+        elif self.group == Group.SN:
+            # Contract top blocks (leading planar axes) via diagonal sum
+            for sz in self.top_block_sizes:
+                if sz == 1:
+                    t = t.sum(dim=self.prefix_ndim)
+                else:
+                    idx = torch.arange(self.n, device=t.device)
+                    # Move leading sz axes to end, extract diagonal, sum
+                    perm = (
+                        list(range(self.prefix_ndim))
+                        + list(range(self.prefix_ndim + sz, t.ndim))
+                        + list(range(self.prefix_ndim, self.prefix_ndim + sz))
+                    )
+                    t = t.permute(*perm)[(Ellipsis,) + (idx,) * sz].sum(dim=-1)
+            # Extract multi-diagonals for through-blocks with |D_i^U| > 1
+            if any(m > 1 for m in self.through_upper_sizes):
+                d = len(self.through_upper_sizes)
+                base_idx = torch.arange(self.n, device=t.device)
+                gather_idx: list[torch.Tensor] = []
+                for i, m in enumerate(self.through_upper_sizes):
+                    shape = [1] * d
+                    shape[i] = self.n
+                    gather_idx.extend([base_idx.reshape(shape)] * m)
+                t = t[(Ellipsis,) + tuple(gather_idx)]
+        else:
+            raise ValueError(f"Unsupported group: {self.group}")
+
+        if self.num_free_axes == 0:
+            return self.core * t
+        reduce_dims = tuple(range(self.prefix_ndim, self.core.ndim))
+        return (self.core * t).sum(dim=reduce_dims)
+
+
 def planar_mult(
     group: str | Group,
     fact: PlanarFactorization,
@@ -274,7 +400,8 @@ def planar_mult(
     signed_cap: bool = False,
     contract_before_chi: bool | Literal["auto"] = False,
     chi_cache: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
-) -> torch.Tensor:
+    sparse_output: bool = False,
+) -> torch.Tensor | SparseTopPairOutput:
     """Apply PLANAR-MULT(G, d_planar, v) to ``v`` of shape ``prefix + (n,)*k``.
 
     Args:
@@ -303,6 +430,16 @@ def planar_mult(
         for _ in range(fact.b):
             w = _contract_bottom_pair_ortho(w, -2, -1)
         # Step 2: middle diagram (through pairs) is the identity map
+        if sparse_output:
+            return SparseTopPairOutput(
+                group=g,
+                n=n,
+                l=fact.planar_diagram.l,
+                prefix_ndim=prefix_ndim,
+                core=w,
+                sigma_l=tuple(fact.sigma_l),
+                num_top_pairs=fact.t,
+            )
         # Step 3: insert top pairs T_t -> T_1
         for _ in range(fact.t):
             w = _prepend_top_pair_ortho(w, prefix_ndim, n)
@@ -314,6 +451,16 @@ def planar_mult(
         for _ in range(fact.b):
             w = _contract_bottom_pair_symp(w, -2, -1, sign=cap_sign)
         # Step 2: middle diagram (through pairs) is the identity map
+        if sparse_output:
+            return SparseTopPairOutput(
+                group=g,
+                n=n,
+                l=fact.planar_diagram.l,
+                prefix_ndim=prefix_ndim,
+                core=w,
+                sigma_l=tuple(fact.sigma_l),
+                num_top_pairs=fact.t,
+            )
         # Step 3: insert top pairs T_t -> T_1 with epsilon
         for _ in range(fact.t):
             w = _prepend_top_pair_symp(w, prefix_ndim, n)
@@ -342,6 +489,16 @@ def planar_mult(
                 w = _contract_bottom_pair_ortho(w, dim1, dim1 + 1)
 
         # Step 3: middle diagram (through pairs) is the identity map
+        if sparse_output:
+            return SparseTopPairOutput(
+                group=g,
+                n=n,
+                l=fact.planar_diagram.l,
+                prefix_ndim=prefix_ndim,
+                core=w,
+                sigma_l=tuple(fact.sigma_l),
+                num_top_pairs=fact.t,
+            )
         # Step 4: insert top pairs T_t -> T_1
         for _ in range(fact.t):
             w = _prepend_top_pair_ortho(w, prefix_ndim, n)
@@ -351,6 +508,29 @@ def planar_mult(
         # Step 1: contract bottom blocks B_b -> B_1
         for blk in reversed(fact.bottom_blocks):
             w = _contract_bottom_block_sn(w, len(blk), n)
+        if sparse_output:
+            # Extract lower multi-diagonals only -> compact shape prefix + (n,)*d
+            d_cnt = len(fact.through_blocks)
+            lower_sizes = [len(dl) for _, dl in fact.through_blocks]
+            upper_sizes = tuple(len(du) for du, _ in fact.through_blocks)
+            if d_cnt > 0 and any(m > 1 for m in lower_sizes):
+                base_idx = torch.arange(n, device=w.device)
+                gather_idx: list[torch.Tensor] = []
+                for i, m in enumerate(lower_sizes):
+                    shape = [1] * d_cnt
+                    shape[i] = n
+                    gather_idx.extend([base_idx.reshape(shape)] * m)
+                w = w[(Ellipsis,) + tuple(gather_idx)]
+            return SparseTopPairOutput(
+                group=g,
+                n=n,
+                l=fact.planar_diagram.l,
+                prefix_ndim=prefix_ndim,
+                core=w,
+                sigma_l=tuple(fact.sigma_l),
+                through_upper_sizes=upper_sizes,
+                top_block_sizes=tuple(len(blk) for blk in fact.top_blocks),
+            )
         # Step 2: transfer operation on through-blocks D_1, ..., D_d
         w = _transfer_sn(w, prefix_ndim, fact.through_blocks, n)
         # Step 3: insert top blocks T_t -> T_1
@@ -373,7 +553,7 @@ class CompiledDiagramPlan:
     contract_before_chi: bool | Literal["auto"] = False
     chi_cache: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
 
-    def __call__(self, v: torch.Tensor) -> torch.Tensor:
+    def __call__(self, v: torch.Tensor, *, sparse_output: bool = False) -> torch.Tensor | SparseTopPairOutput:
         k, l = self.diagram.k, self.diagram.l
         v_p = permute(v, self.factorization.sigma_k, k=k)
         w = planar_mult(
@@ -384,7 +564,11 @@ class CompiledDiagramPlan:
             signed_cap=self.signed_cap,
             contract_before_chi=self.contract_before_chi,
             chi_cache=self.chi_cache,
+            sparse_output=sparse_output,
         )
+        if sparse_output:
+            return w
+        assert isinstance(w, torch.Tensor)
         return permute(w, self.factorization.sigma_l, k=l)
 
 
@@ -425,7 +609,8 @@ def matrix_mult(
     signed_cap: bool = False,
     contract_before_chi: bool | Literal["auto"] = False,
     through_order: Literal["bottom", "top"] = "bottom",
-) -> torch.Tensor:
+    sparse_output: bool = False,
+) -> torch.Tensor | SparseTopPairOutput:
     """Execute Algorithm 1 (MATRIX-MULT) from Pearce-Crump (2023).
 
     Args:
@@ -450,7 +635,7 @@ def matrix_mult(
         through_order=through_order,
         precompute_chi=False,
     )
-    return plan(v)
+    return plan(v, sparse_output=sparse_output)
 
 
 def matrix_mult_einsum(

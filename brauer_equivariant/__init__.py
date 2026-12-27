@@ -7,12 +7,20 @@ Reference:
 
 from .algorithm import (
     CompiledDiagramPlan,
+    SparseTopPairOutput,
     compile_diagram_plan,
     estimate_so_flops,
     matrix_mult,
     matrix_mult_einsum,
     permute,
     planar_mult,
+)
+from .basis import (
+    BasisReduction,
+    compute_diagram_gram,
+    reduce_diagram_basis,
+    safe_svd,
+    standard_svd,
 )
 from .benchmarks import FlopsComparison, benchmark_diagram, compute_flops, get_device
 from .dense import (
@@ -79,7 +87,14 @@ __all__ = [
     "matrix_mult_einsum",
     "compile_diagram_plan",
     "CompiledDiagramPlan",
+    "SparseTopPairOutput",
     "estimate_so_flops",
+    # Minimal-basis reduction & Safe-SVD
+    "BasisReduction",
+    "safe_svd",
+    "standard_svd",
+    "compute_diagram_gram",
+    "reduce_diagram_basis",
     # Dense reference
     "build_partition_matrix",
     "build_symplectic_matrix",

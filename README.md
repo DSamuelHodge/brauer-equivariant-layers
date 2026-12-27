@@ -98,8 +98,11 @@ from brauer_equivariant import (
     SymplecticLinear,
     SpecialOrthogonalLinear,
     SymmetricLinear,
+    EquivariantLinear,
     EquivariantMLP,
     SymplecticInvariantActivation,
+    reduce_diagram_basis,
+    safe_svd,
 )
 
 x = torch.randn(8, 3, 3, 3)  # batch=8, in_channels=3, k=2, n=3
@@ -118,6 +121,16 @@ y_inv = mlp(x)  # (8, 2)
 # Exact Sp(4)-equivariant nonlinear activation (gates on <X_c, Omega^{⊗k} X_{c'}>)
 sp_act = SymplecticInvariantActivation(k=1, channels=4, n=4, use_full_gram=True)
 z_sp = sp_act(torch.randn(8, 4, 4))  # (8, 4, 4)
+
+# Minimal-basis reduction via Safe-SVD (removes redundant diagrams when n < k + l - 1)
+red_info = reduce_diagram_basis("O", k=4, l=4, n=2, method="safe_svd")  # 105 -> 35 diagrams
+red_layer = EquivariantLinear("O", n=2, k=4, l=4, in_channels=2, out_channels=2, reduce_basis="safe_svd")
+
+# Sparse top-pair output (skips dense n^t expansion until .to_dense() is called)
+from brauer_equivariant import matrix_mult, PartitionDiagram
+d_top = PartitionDiagram.from_blocks(k=2, l=6, blocks=[(0, 1), (2, 3), (4, 5), (6, 7)])
+sp_out = matrix_mult("O", d_top, torch.randn(4, 6, 6), n=6, sparse_output=True)
+print(f"Compression: {sp_out.compression_ratio:.0f}x")  # 46656x
 ```
 
 ### 4. Verification, Reference Matrices & Benchmarking
@@ -192,15 +205,16 @@ Or run either one-click interactive notebook in **Google Colab** (both auto-sele
 - **Benchmarks:** [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/DSamuelHodge/brauer-equivariant-layers/blob/main/notebooks/benchmarks.ipynb) — [notebooks/benchmarks.ipynb](notebooks/benchmarks.ipynb)
 - **Training vs Plain MLP:** [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/DSamuelHodge/brauer-equivariant-layers/blob/main/notebooks/training_comparison.ipynb) — [notebooks/training_comparison.ipynb](notebooks/training_comparison.ipynb)
 - **Physics Benchmarks ($Sp(4)$ Hamiltonian & $SO(3)$ Chiral Forces):** [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/DSamuelHodge/brauer-equivariant-layers/blob/main/notebooks/physics_benchmarks.ipynb) — [notebooks/physics_benchmarks.ipynb](notebooks/physics_benchmarks.ipynb)
+- **Minimal Basis (`Safe-SVD` vs `SVD`), Sparse Top-Pairs & `torch.compile`:** [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/DSamuelHodge/brauer-equivariant-layers/blob/main/notebooks/basis_sparse_compile.ipynb) — [notebooks/basis_sparse_compile.ipynb](notebooks/basis_sparse_compile.ipynb)
 
 Locally, install with `pip install -e ".[notebook]"` for matplotlib plots. *(Note: if the repo is private, authorize GitHub with "Include private repos" in Colab.)*
 
-The test suite (**108 tests**) verifies:
+The test suite (**133 tests**) verifies:
 - Diagram enumeration counts (double factorials, Bell/Stirling numbers, $(l+k)\backslash n$) and planarity.
 - All 4 worked examples from Appendices D & E down to exact cycle notation and $\le 3 \times 10^{-16}$ error.
 - Exhaustive dense-matrix parity across 30 `(group, n, k, l)` configurations (including edge cases $k=0, l=0, n=1, s=0, s=n$).
 - Monoidal tensor-product ($\otimes \mapsto$ Kronecker product) and composition functoriality, including the $Sp(n)$ loop/snake sign subtlety.
-- Random-element equivariance, $SO(3)$ anti-equivariance under reflections, symmetry-separation tests, exact `SymplecticInvariantActivation` equivariance & nonlinearity, `torch.autograd.gradcheck`, dense-vs-Algorithm-1 gradient parity, and synthetic training convergence.
+- Random-element equivariance, $SO(3)$ anti-equivariance under reflections, symmetry-separation tests, exact `SymplecticInvariantActivation` equivariance & nonlinearity, `Safe-SVD` vs standard `SVD` stability & `autograd.gradcheck`, analytical Gram parity, minimal-basis subspace equivalence, sparse top-pair outputs, dense-vs-Algorithm-1 gradient parity, and synthetic training convergence.
 
 ---
 
@@ -213,18 +227,21 @@ brauer-equivariant-layers/
 │   ├── factor.py        # FACTOR(G, d) -> (sigma_k, d_planar, sigma_l) preserving Sp/SO signs
 │   ├── groups.py        # Symplectic form Omega, Levi-Civita table, group samplers, rho_k(g)
 │   ├── dense.py         # Explicit dense builders E_beta, F_beta, H_alpha, E_pi (reference/naive)
-│   ├── algorithm.py     # PERMUTE, PLANAR-MULT, MATRIX-MULT, CompiledDiagramPlan, einsum baseline
-│   ├── layers.py        # EquivariantLinear, O/Sp/SO/S_n subclasses, SymplecticInvariantActivation, EquivariantMLP
+│   ├── algorithm.py     # PERMUTE, PLANAR-MULT, MATRIX-MULT, SparseTopPairOutput, CompiledDiagramPlan, einsum baseline
+│   ├── basis.py         # Safe-SVD vs SVD, analytical Gram, pivoted minimal-basis reduction
+│   ├── layers.py        # EquivariantLinear (with reduce_basis), O/Sp/SO/S_n subclasses, SymplecticInvariantActivation, EquivariantMLP
 │   └── benchmarks.py    # Exact FLOPs calculators & wall-clock benchmarks
-├── tests/               # 108 pytest checks
+├── tests/               # 133 pytest checks
 ├── examples/
 │   ├── demo_and_benchmark.py
 │   ├── train_comparison.py
-│   └── physics_benchmarks.py
+│   ├── physics_benchmarks.py
+│   └── bench_direction2.py
 ├── notebooks/
 │   ├── benchmarks.ipynb          # Interactive CPU/CUDA benchmark notebook with plots
 │   ├── training_comparison.ipynb # One-click Colab training vs Plain MLP notebook
-│   └── physics_benchmarks.ipynb  # One-click Colab Sp(4) HNN & SO(3) chiral force notebook
+│   ├── physics_benchmarks.ipynb  # One-click Colab Sp(4) HNN & SO(3) chiral force notebook
+│   └── basis_sparse_compile.ipynb # One-click Colab Safe-SVD, sparse outputs & torch.compile notebook
 ├── pyproject.toml
 ├── REVIEW.md            # Technical review & errata for arXiv:2304.14165
 └── README.md
