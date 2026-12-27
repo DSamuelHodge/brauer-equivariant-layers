@@ -52,6 +52,7 @@ from .layers import (
     OrthogonalLinear,
     SpecialOrthogonalLinear,
     SymmetricLinear,
+    SymplecticInvariantActivation,
     SymplecticLinear,
 )
 
@@ -97,6 +98,7 @@ __all__ = [
     "SpecialOrthogonalLinear",
     "SymmetricLinear",
     "EquivariantTensorNormActivation",
+    "SymplecticInvariantActivation",
     "EquivariantMLP",
     # Benchmarks
     "FlopsComparison",

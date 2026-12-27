@@ -99,6 +99,7 @@ from brauer_equivariant import (
     SpecialOrthogonalLinear,
     SymmetricLinear,
     EquivariantMLP,
+    SymplecticInvariantActivation,
 )
 
 x = torch.randn(8, 3, 3, 3)  # batch=8, in_channels=3, k=2, n=3
@@ -113,6 +114,10 @@ y_sp = SymplecticLinear(n=4, k=2, l=2, in_channels=3, out_channels=4)(
 # Multi-layer network: (R^3)^{⊗2} -> (R^3)^{⊗1} -> R (SO(3)-invariant)
 mlp = EquivariantMLP(group="SO", n=3, orders=[2, 1, 0], channels=[3, 8, 2], bias=True)
 y_inv = mlp(x)  # (8, 2)
+
+# Exact Sp(4)-equivariant nonlinear activation (gates on <X_c, Omega^{⊗k} X_{c'}>)
+sp_act = SymplecticInvariantActivation(k=1, channels=4, n=4, use_full_gram=True)
+z_sp = sp_act(torch.randn(8, 4, 4))  # (8, 4, 4)
 ```
 
 ### 4. Verification, Reference Matrices & Benchmarking
@@ -157,7 +162,7 @@ timings = benchmark_diagram("SO", d, n=3, batch_size=16)
 - **Dense intermediate & output tensor materialization:** Output tensors are stored densely as $(\mathbb{R}^n)^{\otimes l}$ ($n^l$ entries), even when top-row pairs/blocks make the result sparse (only $n^{l-t}$ distinct non-zero entries).
 - **Small-tensor dispatch overhead:** For small $(n, k, l)$ and small batch sizes (e.g., $n \le 4, k=l=4, B=1$), PyTorch kernel-launch/permute overhead makes Algorithm 1 comparable to or slower than a single BLAS GEMV. Real wall-clock speedups appear once $n$ or batch size grows (e.g., **89–112× faster than dense** at $n=8, k=l=4$ on CPU).
 - **$SO(n)$ factorial limit:** The sparse Levi-Civita operator caches all $n!$ index permutations, currently capped at $n \le 9$ (`9! = 362,880`).
-- **Nonlinearity caveat for $Sp(n)$:** Standard Frobenius norms are *not* $Sp(2m)$-invariant, so `EquivariantMLP` omits norm-gating activations between intermediate $Sp(n)$ layers of order $l > 0$ to preserve exact equivariance (standard `SiLU` is still applied at scalar order $l=0$).
+- **Nonlinearity note for $Sp(n)$:** Standard Frobenius norms are *not* $Sp(2m)$-invariant, so `EquivariantMLP` uses `SymplecticInvariantActivation` between intermediate $Sp(n)$ layers of order $l > 0$ (gating channels on the exact symplectic Gram matrix $S_{c,c'} = \langle X_c, \Omega^{\otimes k} X_{c'} \rangle$, with standard `SiLU` at scalar order $l=0$). Note that single-channel odd-order tensors have $S_{0,0} = 0$ identically, so multi-channel hidden layers ($C \ge 2$) are recommended.
 - **Not yet fused / GPU-benchmarked:** All benchmarks were measured on CPU with eager PyTorch 2.16; custom Triton/CUDA kernels or `torch.compile` fusion could substantially reduce dispatch overhead for small tensors.
 - **Exact equivariance only for classical tensor powers:** Does not cover irreducible-representation (Clebsch–Gordan / spherical-harmonic) decompositions such as `e3nn`, nor general finite/compact Lie groups outside $O(n), Sp(n), SO(n), S_n$.
 
@@ -186,15 +191,16 @@ Or run either one-click interactive notebook in **Google Colab** (both auto-sele
 
 - **Benchmarks:** [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/DSamuelHodge/brauer-equivariant-layers/blob/main/notebooks/benchmarks.ipynb) — [notebooks/benchmarks.ipynb](notebooks/benchmarks.ipynb)
 - **Training vs Plain MLP:** [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/DSamuelHodge/brauer-equivariant-layers/blob/main/notebooks/training_comparison.ipynb) — [notebooks/training_comparison.ipynb](notebooks/training_comparison.ipynb)
+- **Physics Benchmarks ($Sp(4)$ Hamiltonian & $SO(3)$ Chiral Forces):** [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/DSamuelHodge/brauer-equivariant-layers/blob/main/notebooks/physics_benchmarks.ipynb) — [notebooks/physics_benchmarks.ipynb](notebooks/physics_benchmarks.ipynb)
 
 Locally, install with `pip install -e ".[notebook]"` for matplotlib plots. *(Note: if the repo is private, authorize GitHub with "Include private repos" in Colab.)*
 
-The test suite (**101 tests**) verifies:
+The test suite (**108 tests**) verifies:
 - Diagram enumeration counts (double factorials, Bell/Stirling numbers, $(l+k)\backslash n$) and planarity.
 - All 4 worked examples from Appendices D & E down to exact cycle notation and $\le 3 \times 10^{-16}$ error.
 - Exhaustive dense-matrix parity across 30 `(group, n, k, l)` configurations (including edge cases $k=0, l=0, n=1, s=0, s=n$).
 - Monoidal tensor-product ($\otimes \mapsto$ Kronecker product) and composition functoriality, including the $Sp(n)$ loop/snake sign subtlety.
-- Random-element equivariance, $SO(3)$ anti-equivariance under reflections, symmetry-separation tests, `torch.autograd.gradcheck`, dense-vs-Algorithm-1 gradient parity, and synthetic training convergence.
+- Random-element equivariance, $SO(3)$ anti-equivariance under reflections, symmetry-separation tests, exact `SymplecticInvariantActivation` equivariance & nonlinearity, `torch.autograd.gradcheck`, dense-vs-Algorithm-1 gradient parity, and synthetic training convergence.
 
 ---
 
@@ -208,15 +214,17 @@ brauer-equivariant-layers/
 │   ├── groups.py        # Symplectic form Omega, Levi-Civita table, group samplers, rho_k(g)
 │   ├── dense.py         # Explicit dense builders E_beta, F_beta, H_alpha, E_pi (reference/naive)
 │   ├── algorithm.py     # PERMUTE, PLANAR-MULT, MATRIX-MULT, CompiledDiagramPlan, einsum baseline
-│   ├── layers.py        # EquivariantLinear, O/Sp/SO/S_n subclasses, EquivariantMLP
+│   ├── layers.py        # EquivariantLinear, O/Sp/SO/S_n subclasses, SymplecticInvariantActivation, EquivariantMLP
 │   └── benchmarks.py    # Exact FLOPs calculators & wall-clock benchmarks
-├── tests/               # 101 pytest checks
+├── tests/               # 108 pytest checks
 ├── examples/
 │   ├── demo_and_benchmark.py
-│   └── train_comparison.py
+│   ├── train_comparison.py
+│   └── physics_benchmarks.py
 ├── notebooks/
 │   ├── benchmarks.ipynb          # Interactive CPU/CUDA benchmark notebook with plots
-│   └── training_comparison.ipynb # One-click Colab training vs Plain MLP notebook
+│   ├── training_comparison.ipynb # One-click Colab training vs Plain MLP notebook
+│   └── physics_benchmarks.ipynb  # One-click Colab Sp(4) HNN & SO(3) chiral force notebook
 ├── pyproject.toml
 ├── REVIEW.md            # Technical review & errata for arXiv:2304.14165
 └── README.md

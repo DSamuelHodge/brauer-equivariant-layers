@@ -10,8 +10,12 @@ from brauer_equivariant import (
     PartitionDiagram,
     SpecialOrthogonalLinear,
     SymmetricLinear,
+    SymplecticInvariantActivation,
     SymplecticLinear,
+    apply_group_action,
     matrix_mult,
+    sample_group_element,
+    symplectic_form,
 )
 
 
@@ -139,3 +143,49 @@ def test_benchmark_device_fallback() -> None:
     res = benchmark_diagram("O", d, n=3, device="cuda", warmup=1, repeats=2)
     assert res["device"] == expected
     assert res["algorithm1_ms"] >= 0.0
+
+
+@pytest.mark.parametrize("n,k,use_full_gram", [(2, 1, False), (4, 1, True), (4, 2, False), (4, 2, True), (2, 3, False)])
+def test_symplectic_invariant_activation_equivariance_and_omega(n: int, k: int, use_full_gram: bool) -> None:
+    torch.manual_seed(123)
+    act = SymplecticInvariantActivation(k=k, channels=3, n=n, use_full_gram=use_full_gram).double()
+    gen = torch.Generator().manual_seed(456)
+    x = torch.randn(4, 3, *((n,) * k), generator=gen, dtype=torch.float64)
+    g = sample_group_element("Sp", n, generator=gen, dtype=torch.float64)
+
+    # Verify matrix-free _apply_omega_tensor matches explicit Omega^{⊗k} contraction
+    omega = symplectic_form(n, dtype=torch.float64)
+    ox_fast = SymplecticInvariantActivation._apply_omega_tensor(x, k, n)
+    ox_ref = apply_group_action(omega, x, k)
+    torch.testing.assert_close(ox_fast, ox_ref, atol=1e-13, rtol=1e-13)
+
+    # Exact Sp(n)-equivariance (batched and unbatched)
+    lhs = act(apply_group_action(g, x, k))
+    rhs = apply_group_action(g, act(x), k)
+    torch.testing.assert_close(lhs, rhs, atol=1e-10, rtol=1e-10)
+
+    x_unbatched = x[0]
+    torch.testing.assert_close(
+        act(apply_group_action(g, x_unbatched, k)),
+        apply_group_action(g, act(x_unbatched), k),
+        atol=1e-10,
+        rtol=1e-10,
+    )
+
+    # Verify genuine nonlinearity: f(2x) != 2f(x)
+    assert (act(2.0 * x) - 2.0 * act(x)).abs().max() > 1e-3
+
+
+def test_symplectic_activation_not_orthogonal_equivariant_and_gradcheck() -> None:
+    torch.manual_seed(7)
+    act = SymplecticInvariantActivation(k=1, channels=3, n=4, use_full_gram=True).double()
+    gen = torch.Generator().manual_seed(8)
+    x = torch.randn(2, 3, 4, generator=gen, dtype=torch.float64)
+    g_o = sample_group_element("O", 4, generator=gen, dtype=torch.float64)
+
+    diff = (act(apply_group_action(g_o, x, 1)) - apply_group_action(g_o, act(x), 1)).abs().max()
+    assert diff > 1e-2
+
+    x_small = torch.randn(2, 2, 2, dtype=torch.float64, requires_grad=True)
+    act_small = SymplecticInvariantActivation(k=1, channels=2, n=2, use_full_gram=True).double()
+    assert torch.autograd.gradcheck(act_small, (x_small,), eps=1e-6, atol=1e-4)

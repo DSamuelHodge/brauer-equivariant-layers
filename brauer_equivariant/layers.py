@@ -322,8 +322,8 @@ class EquivariantTensorNormActivation(nn.Module):
     """G-equivariant activation for O(n)/SO(n) tensor powers: scales each tensor by sigma(||t|| + b).
 
     Note: for k = 0 (scalar invariant features), applies standard SiLU directly.
-    For Sp(n), standard Frobenius norm is NOT Sp(n)-invariant; use a symplectic bilinear
-    invariant (e.g., pair contraction) to gate scalars instead.
+    For Sp(n), standard Frobenius norm is NOT Sp(n)-invariant; use
+    :class:`SymplecticInvariantActivation` instead.
     """
 
     def __init__(self, k: int, channels: int, eps: float = 1e-6) -> None:
@@ -341,6 +341,96 @@ class EquivariantTensorNormActivation(nn.Module):
         b_shape[x.ndim - self.k - 1] = -1
         gate = torch.sigmoid(norm + self.bias.reshape(b_shape))
         return x * gate
+
+
+class SymplecticInvariantActivation(nn.Module):
+    """Exact Sp(n)-equivariant activation gating on symplectic Gram invariants.
+
+    Unlike Frobenius norm (which is NOT Sp(n)-invariant), for any even ``n = 2m`` and
+    tensor order ``k >= 1`` the cross-channel symplectic pairing
+
+        S_{c, c'} = <X_c, Omega^{⊗k} X_{c'}>
+
+    is strictly Sp(n)-invariant because ``g^T Omega g = Omega`` for all ``g in Sp(n)``.
+    Applying ``Omega`` to each trailing axis is matrix-free in the basis
+    ``(1, 1', ..., m, m')`` (signed swap of adjacent pairs).
+
+    Each channel ``c`` is multiplicatively gated by a learned smooth function of its
+    row in ``asinh(S)`` (optionally including the full flattened Gram matrix when
+    ``use_full_gram=True``), preserving exact Sp(n)-equivariance. For ``k = 0``
+    (scalar invariants), standard SiLU is applied directly.
+    """
+
+    def __init__(
+        self,
+        k: int,
+        channels: int,
+        n: int,
+        use_full_gram: bool = False,
+        gate_scale: float = 2.0,
+    ) -> None:
+        super().__init__()
+        if n < 2 or n % 2 != 0:
+            raise ValueError(f"Sp(n) requires even n >= 2, got n={n}.")
+        self.k = int(k)
+        self.channels = int(channels)
+        self.n = int(n)
+        self.use_full_gram = bool(use_full_gram)
+        self.gate_scale = float(gate_scale)
+
+        if self.k == 0:
+            self.bias = nn.Parameter(torch.zeros(self.channels))
+            self.gate_weight: nn.Parameter | None = None
+            self.gate_proj: nn.Linear | None = None
+        else:
+            if self.use_full_gram:
+                self.gate_weight = None
+                self.gate_proj = nn.Linear(self.channels * self.channels, self.channels)
+                nn.init.normal_(self.gate_proj.weight, mean=0.0, std=0.1 / math.sqrt(self.channels))
+                nn.init.zeros_(self.gate_proj.bias)
+            else:
+                self.gate_weight = nn.Parameter(
+                    torch.randn(self.channels, self.channels) * (0.1 / math.sqrt(self.channels))
+                )
+                self.gate_proj = None
+                self.bias = nn.Parameter(torch.zeros(self.channels))
+
+    @staticmethod
+    def _apply_omega_tensor(x: torch.Tensor, k: int, n: int) -> torch.Tensor:
+        """Apply Omega^{⊗k} to the trailing k axes without materializing Omega."""
+        out = x
+        m = n // 2
+        for i in range(k):
+            axis = x.ndim - k + i
+            paired = out.unflatten(axis, (m, 2))
+            even = paired.select(axis + 1, 0)
+            odd = paired.select(axis + 1, 1)
+            out = torch.stack((odd, -even), dim=axis + 1).flatten(axis, axis + 1)
+        return out
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.k == 0:
+            b_shape = (1,) * (x.ndim - 1) + (self.channels,)
+            return torch.nn.functional.silu(x + self.bias.view(b_shape))
+
+        ox = self._apply_omega_tensor(x, self.k, self.n)
+        prefix = x.shape[: x.ndim - self.k - 1]
+        c = self.channels
+        x_flat = x.reshape(*prefix, c, -1)
+        ox_flat = ox.reshape(*prefix, c, -1)
+        # Symplectic Gram matrix S_{..., c, c'} = <x_c, Omega^{⊗k} x_{c'}>
+        gram = torch.matmul(x_flat, ox_flat.transpose(-1, -2))
+        inv = torch.asinh(gram)
+
+        if self.use_full_gram:
+            assert self.gate_proj is not None
+            gate_logits = self.gate_proj(inv.reshape(*prefix, c * c))
+        else:
+            assert self.gate_weight is not None
+            gate_logits = (inv * self.gate_weight).sum(dim=-1) + self.bias
+
+        gate = self.gate_scale * torch.sigmoid(gate_logits)
+        return x * gate.reshape(*prefix, c, *((1,) * self.k))
 
 
 class EquivariantMLP(nn.Module):
@@ -380,11 +470,15 @@ class EquivariantMLP(nn.Module):
                     layers.append(nn.SiLU())
                 elif self.group in (Group.O, Group.SO):
                     layers.append(EquivariantTensorNormActivation(k=l_out, channels=c_out))
-                elif self.group == Group.SP and l_out == 0:
-                    layers.append(nn.SiLU())
-                else:
-                    # Preserve exact Sp(n) equivariance when intermediate order > 0
-                    pass
+                elif self.group == Group.SP:
+                    if l_out == 0:
+                        layers.append(nn.SiLU())
+                    else:
+                        layers.append(
+                            SymplecticInvariantActivation(
+                                k=l_out, channels=c_out, n=n, use_full_gram=(c_out <= 8)
+                            )
+                        )
         self.net = nn.Sequential(*layers)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
