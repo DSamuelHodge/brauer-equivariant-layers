@@ -1,0 +1,126 @@
+"""Tests for nn.Module layers: backend parity, autograd gradcheck, and training convergence."""
+
+import pytest
+import torch
+
+from brauer_equivariant import (
+    EquivariantLinear,
+    EquivariantMLP,
+    OrthogonalLinear,
+    PartitionDiagram,
+    SpecialOrthogonalLinear,
+    SymmetricLinear,
+    SymplecticLinear,
+    matrix_mult,
+)
+
+
+@pytest.mark.parametrize(
+    "group,n,k,l",
+    [
+        ("O", 3, 2, 2),
+        ("Sp", 2, 2, 2),
+        ("SO", 3, 2, 1),
+        ("SO", 3, 3, 2),
+        ("Sn", 3, 2, 2),
+    ],
+)
+def test_layer_algorithm1_matches_dense_and_grads(group: str, n: int, k: int, l: int) -> None:
+    torch.manual_seed(42)
+    layer_algo = EquivariantLinear(
+        group=group, n=n, k=k, l=l, in_channels=2, out_channels=3, bias=True, backend="algorithm1"
+    ).double()
+    layer_dense = EquivariantLinear(
+        group=group, n=n, k=k, l=l, in_channels=2, out_channels=3, bias=True, backend="dense"
+    ).double()
+    layer_dense.load_state_dict(layer_algo.state_dict())
+
+    x1 = torch.randn(4, 2, *((n,) * k), dtype=torch.float64, requires_grad=True)
+    x2 = x1.detach().clone().requires_grad_(True)
+
+    y1 = layer_algo(x1)
+    y2 = layer_dense(x2)
+    torch.testing.assert_close(y1, y2, atol=1e-12, rtol=1e-12)
+
+    target = torch.randn_like(y1)
+    ((y1 - target) ** 2).mean().backward()
+    ((y2 - target) ** 2).mean().backward()
+
+    torch.testing.assert_close(x1.grad, x2.grad, atol=1e-12, rtol=1e-12)
+    torch.testing.assert_close(layer_algo.weight.grad, layer_dense.weight.grad, atol=1e-12, rtol=1e-12)
+    if layer_algo.bias_weight is not None:
+        torch.testing.assert_close(
+            layer_algo.bias_weight.grad, layer_dense.bias_weight.grad, atol=1e-12, rtol=1e-12
+        )
+
+
+def test_autograd_gradcheck_all_groups() -> None:
+    torch.manual_seed(0)
+    cases = [
+        ("O", PartitionDiagram.from_blocks(k=4, l=2, blocks=[(1, 2), (3, 4), (5, 6)], one_indexed=True), 2, {}),
+        ("Sp", PartitionDiagram.from_blocks(k=4, l=2, blocks=[(1, 2), (3, 4), (5, 6)], one_indexed=True), 2, {}),
+        ("Sp", PartitionDiagram.from_blocks(k=4, l=2, blocks=[(1, 2), (3, 4), (5, 6)], one_indexed=True), 2, {"signed_cap": True}),
+        ("SO", PartitionDiagram.from_blocks(k=3, l=2, blocks=[(1,), (2, 3), (4,), (5,)], one_indexed=True), 3, {"contract_before_chi": False}),
+        ("SO", PartitionDiagram.from_blocks(k=3, l=2, blocks=[(1,), (2, 3), (4,), (5,)], one_indexed=True), 3, {"contract_before_chi": True}),
+        ("SO", PartitionDiagram.from_blocks(k=4, l=2, blocks=[(1,), (2, 3), (4,), (5, 6)], one_indexed=True), 2, {"contract_before_chi": False}),
+        ("SO", PartitionDiagram.from_blocks(k=4, l=2, blocks=[(1,), (2, 3), (4,), (5, 6)], one_indexed=True), 2, {"contract_before_chi": True}),
+        ("Sn", PartitionDiagram.from_blocks(k=3, l=3, blocks=[(1, 2), (3, 4, 5), (6,)], one_indexed=True), 3, {}),
+    ]
+    for grp, d, n, kwargs in cases:
+        v = torch.randn((2,) + (n,) * d.k, dtype=torch.float64, requires_grad=True)
+        assert torch.autograd.gradcheck(
+            lambda x: matrix_mult(grp, d, x, n, **kwargs), (v,), eps=1e-6, atol=1e-4
+        )
+
+
+def test_subclass_wrappers() -> None:
+    o_lin = OrthogonalLinear(n=3, k=2, l=0, in_channels=2, out_channels=3)
+    sp_lin = SymplecticLinear(n=2, k=2, l=2, in_channels=2, out_channels=2)
+    so_lin = SpecialOrthogonalLinear(n=3, k=2, l=1, in_channels=2, out_channels=2)
+    sn_lin = SymmetricLinear(n=3, k=2, l=2, in_channels=2, out_channels=2)
+
+    assert o_lin(torch.randn(4, 2, 3, 3)).shape == (4, 3)
+    assert sp_lin(torch.randn(4, 2, 2, 2)).shape == (4, 2, 2, 2)
+    assert so_lin(torch.randn(4, 2, 3, 3)).shape == (4, 2, 3)
+    assert sn_lin(torch.randn(4, 2, 3, 3)).shape == (4, 2, 3, 3)
+
+
+def test_training_so3_cross_product_task() -> None:
+    """Train a tiny SO(3)-equivariant layer to recover the cross product u x v."""
+    torch.manual_seed(0)
+    layer = SpecialOrthogonalLinear(n=3, k=2, l=1, in_channels=1, out_channels=1, bias=False)
+    opt = torch.optim.Adam(layer.parameters(), lr=0.1)
+
+    u = torch.randn(32, 3)
+    v = torch.randn(32, 3)
+    x = torch.einsum("bi,bj->bij", u, v).unsqueeze(1)  # (32, 1, 3, 3)
+    y = torch.linalg.cross(u, v).unsqueeze(1)  # (32, 1, 3)
+
+    init_loss = ((layer(x) - y) ** 2).mean().item()
+    for _ in range(150):
+        opt.zero_grad()
+        loss = ((layer(x) - y) ** 2).mean()
+        loss.backward()
+        opt.step()
+    final_loss = ((layer(x) - y) ** 2).mean().item()
+    assert final_loss < 1e-6 * max(init_loss, 1.0)
+
+
+def test_training_o3_invariant_mlp() -> None:
+    """Train an O(3)-equivariant MLP on a matrix trace + Frobenius norm target."""
+    torch.manual_seed(1)
+    model = EquivariantMLP(group="O", n=3, orders=[2, 2, 0], channels=[1, 4, 1], bias=True)
+    opt = torch.optim.Adam(model.parameters(), lr=0.05)
+
+    x = torch.randn(40, 1, 3, 3)
+    traces = torch.einsum("bii->b", x[:, 0]).unsqueeze(1)
+    y = 2.0 * traces - 1.0
+
+    init_loss = ((model(x) - y) ** 2).mean().item()
+    for _ in range(120):
+        opt.zero_grad()
+        loss = ((model(x) - y) ** 2).mean()
+        loss.backward()
+        opt.step()
+    final_loss = ((model(x) - y) ** 2).mean().item()
+    assert final_loss < 0.05 * init_loss
