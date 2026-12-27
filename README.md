@@ -1,5 +1,7 @@
 # brauer-equivariant
 
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/DSamuelHodge/brauer-equivariant-layers/blob/main/notebooks/benchmarks.ipynb)
+
 A differentiable PyTorch implementation of **Edward Pearce-Crump (2023)**, *"An Algorithm for Computing with Brauer’s Group Equivariant Neural Network Layers"* (`arXiv:2304.14165`).
 
 It provides both the low-level diagrammatic multiplication algorithm (**Algorithm 1: `MATRIX-MULT`**) and batched, multi-channel `nn.Module` layers equivariant to four classical symmetry groups on tensor power spaces $(\mathbb{R}^n)^{\otimes k} \to (\mathbb{R}^n)^{\otimes l}$:
@@ -180,9 +182,11 @@ python -m pytest -v
 python examples/demo_and_benchmark.py
 ```
 
-Or run the interactive benchmark notebook (auto-selects **CUDA** if available, falling back cleanly to **CPU**):
+Or run the one-click interactive benchmark notebook in **Google Colab** (auto-selects **CUDA** GPU when available, falling back cleanly to **CPU**):
 
-- [notebooks/benchmarks.ipynb](notebooks/benchmarks.ipynb) — installs with `pip install -e ".[notebook]"` for matplotlib plots.
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/DSamuelHodge/brauer-equivariant-layers/blob/main/notebooks/benchmarks.ipynb)
+
+- [notebooks/benchmarks.ipynb](notebooks/benchmarks.ipynb) — locally, install with `pip install -e ".[notebook]"` for matplotlib plots. *(Note: if the repo is private, authorize GitHub with "Include private repos" in Colab.)*
 
 The test suite (**101 tests**) verifies:
 - Diagram enumeration counts (double factorials, Bell/Stirling numbers, $(l+k)\backslash n$) and planarity.
