@@ -20,6 +20,7 @@ import json
 import math
 import os
 import statistics
+import sys
 import time
 import urllib.request
 from pathlib import Path
@@ -27,6 +28,10 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn as nn
+
+_ROOT = Path(__file__).resolve().parent.parent
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
 
 from brauer_equivariant import (
     EquivariantLinear,
