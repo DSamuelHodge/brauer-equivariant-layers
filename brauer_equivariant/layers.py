@@ -238,6 +238,9 @@ class EquivariantLinear(nn.Module):
     def _compute_bias(self, device: torch.device, dtype: torch.dtype) -> torch.Tensor | None:
         if self.bias_weight is None:
             return None
+        if self._fast_22_mode == "O" and self.num_bias_basis == 1:
+            form = self._cached_form_22(device, dtype)
+            return self.bias_weight[:, 0:1].unsqueeze(-1) * form
         one = torch.ones((), device=device, dtype=dtype)
         basis_tensors = torch.stack([plan(one) for plan in self._bias_plans], dim=0)
         # basis_tensors: (num_bias_basis, n, ..., n)
@@ -835,8 +838,9 @@ class OrthogonalAlgebraicLayer(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         invs = self._trace_invariants(x)
         gate = self.mix_scale * torch.tanh(self.gate_mlp(invs)).unsqueeze(-1).unsqueeze(-1)
-        left = torch.einsum("oc,...cij->...oij", self.proj_left, x)
-        right = torch.einsum("oc,...cij->...oij", self.proj_right, x)
+        x_ch = x.movedim(-3, -1)
+        left = torch.nn.functional.linear(x_ch, self.proj_left).movedim(-1, -3)
+        right = torch.nn.functional.linear(x_ch, self.proj_right).movedim(-1, -3)
         # Bound smoothly using the strictly O(n)-invariant Frobenius norm (never elementwise!).
         quad = torch.matmul(left, right.transpose(-1, -2))
         q_norm = torch.sqrt((quad * quad).sum(dim=(-2, -1), keepdim=True) + 1e-6)

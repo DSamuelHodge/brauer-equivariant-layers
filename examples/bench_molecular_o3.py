@@ -143,6 +143,45 @@ def _directed_edges(n_atoms: int) -> tuple[torch.Tensor, torch.Tensor]:
     return ii[mask], jj[mask]
 
 
+def _sym6_from_3x3(x: torch.Tensor) -> torch.Tensor:
+    """Extract 6-vector s from x (..., 3, 3) such that s · u6 == u^T x u for any x."""
+    return torch.stack(
+        (
+            x[..., 0, 0],
+            x[..., 1, 1],
+            x[..., 2, 2],
+            x[..., 0, 1] + x[..., 1, 0],
+            x[..., 0, 2] + x[..., 2, 0],
+            x[..., 1, 2] + x[..., 2, 1],
+        ),
+        dim=-1,
+    )
+
+
+def _u6_from_u(u: torch.Tensor) -> torch.Tensor:
+    """Upper-triangular quadratic monomials (xx, yy, zz, xy, xz, yz) of u (..., 3)."""
+    return torch.stack(
+        (
+            u[..., 0] * u[..., 0],
+            u[..., 1] * u[..., 1],
+            u[..., 2] * u[..., 2],
+            u[..., 0] * u[..., 1],
+            u[..., 0] * u[..., 2],
+            u[..., 1] * u[..., 2],
+        ),
+        dim=-1,
+    )
+
+
+def _mat3x3_from_sym6(s6: torch.Tensor) -> torch.Tensor:
+    """Reconstruct symmetric 3x3 matrix from (xx, yy, zz, xy, xz, yz)."""
+    xx, yy, zz, xy, xz, yz = s6.unbind(dim=-1)
+    r0 = torch.stack((xx, xy, xz), dim=-1)
+    r1 = torch.stack((xy, yy, yz), dim=-1)
+    r2 = torch.stack((xz, yz, zz), dim=-1)
+    return torch.stack((r0, r1, r2), dim=-2)
+
+
 class BrauerAlgMD17EnergyForce(nn.Module):
     """Cartesian O(3) (or chiral SO(3)) molecular potential built on ``OrthogonalAlgebraicLayer``.
 
@@ -171,15 +210,19 @@ class BrauerAlgMD17EnergyForce(nn.Module):
         chiral: bool = False,
         hidden: int = 32,
         dropout: float = 0.0,
+        impl: str = "fast",
     ) -> None:
         super().__init__()
         if readout not in ("node", "edge"):
             raise ValueError(f"readout must be 'node' or 'edge', got {readout!r}.")
+        if impl not in ("fast", "reference"):
+            raise ValueError(f"impl must be 'fast' or 'reference', got {impl!r}.")
         self.register_buffer("z_types", z_types)
         n_atoms = len(z_types)
         ei, ej = _directed_edges(n_atoms)
         self.register_buffer("ei", ei)
         self.register_buffer("ej", ej)
+        self.register_buffer("eye_mask", torch.eye(n_atoms, dtype=torch.bool).view(1, n_atoms, n_atoms, 1), persistent=False)
         self.register_buffer("rbf_centers", torch.linspace(0.5, 4.5, n_rbf))
         self.rcut = float(rcut)
         self.c_v = int(c_v)
@@ -187,6 +230,7 @@ class BrauerAlgMD17EnergyForce(nn.Module):
         self.n_hops = int(n_hops)
         self.readout = readout
         self.chiral = bool(chiral)
+        self.impl = impl
         self.norm_scale = 4.0
 
         self.z_emb = nn.Embedding(10, c_s)
@@ -269,6 +313,105 @@ class BrauerAlgMD17EnergyForce(nn.Module):
         return torch.cat((s, tr, v_sq, xv_sq), dim=-1)
 
     def energy(self, R: torch.Tensor) -> torch.Tensor:
+        if self.impl == "reference":
+            return self._energy_reference(R)
+        return self._energy_fast(R)
+
+    def _energy_fast(self, R: torch.Tensor) -> torch.Tensor:
+        """Exact-parity v2 energy path (zero 5D edge gathers, dense matmul agg, reused invariants)."""
+        b, n_atoms, _ = R.shape
+        ei, ej = self.ei, self.ej
+
+        # Dense pairwise geometry with masked diagonal (exact 0 on diagonal, finite grads)
+        diff = R.unsqueeze(1) - R.unsqueeze(2)  # (B, N, N, 3): diff[:, i, j] = R_j - R_i
+        eye = self.eye_mask
+        r_sq = (diff * diff).sum(dim=-1, keepdim=True)
+        r_len_nn = torch.sqrt(r_sq + eye.to(R.dtype)).clamp(min=1e-6)
+        inv_r = torch.where(eye, torch.zeros_like(r_len_nn), 1.0 / r_len_nn)
+        u_nn = diff * inv_r  # (B, N, N, 3)
+        env_nn = torch.where(eye, torch.zeros_like(r_len_nn), _cosine_cutoff(r_len_nn, self.rcut))
+        rbf_nn = torch.exp(-((r_len_nn - self.rbf_centers) ** 2) * 2.0) * env_nn
+
+        u6_nn = _u6_from_u(u_nn)  # (B, N, N, 6)
+        rbf = rbf_nn[:, ei, ej, :]
+        env = env_nn[:, ei, ej, :]
+
+        s = self.z_emb(self.z_types).unsqueeze(0).expand(b, -1, -1)  # (B, N, c_s)
+        e_in = torch.cat((s[:, ei, :], s[:, ej, :], rbf), dim=-1)
+        ew = self.edge_w1(e_in) * env
+        wv_nn = torch.zeros(b, n_atoms, n_atoms, self.c_v, device=R.device, dtype=R.dtype)
+        wm_nn = torch.zeros(b, n_atoms, n_atoms, self.c_m, device=R.device, dtype=R.dtype)
+        wv_nn[:, ei, ej, :] = ew[..., : self.c_v]
+        wm_nn[:, ei, ej, :] = ew[..., self.c_v :]
+
+        # Dense matmul aggregation (zero 5D x_msg allocation, zero index_add_ scatter-add)
+        v = torch.matmul(wv_nn.transpose(-1, -2), u_nn) / self.norm_scale  # (B, N, c_v, 3)
+        x6 = torch.matmul(wm_nn.transpose(-1, -2), u6_nn) / self.norm_scale  # (B, N, c_m, 6)
+        x = _mat3x3_from_sym6(x6)  # (B, N, c_m, 3, 3)
+
+        xv = None
+        last_n_inv = None
+        for hop in range(self.n_hops):
+            if hop > 0:
+                e_in_h = torch.cat((s[:, ei, :], s[:, ej, :], rbf), dim=-1)
+                ew_h = self.hop_w[hop - 1](e_in_h) * env
+                wv_h_nn = torch.zeros(b, n_atoms, n_atoms, self.c_v, device=R.device, dtype=R.dtype)
+                wm_h_nn = torch.zeros(b, n_atoms, n_atoms, self.c_m, device=R.device, dtype=R.dtype)
+                wv_h_nn[:, ei, ej, :] = ew_h[..., : self.c_v]
+                wm_h_nn[:, ei, ej, :] = ew_h[..., self.c_v :]
+                v = v + torch.matmul(wv_h_nn.transpose(-1, -2), u_nn) / self.norm_scale
+                x = x + _mat3x3_from_sym6(torch.matmul(wm_h_nn.transpose(-1, -2), u6_nn) / self.norm_scale)
+
+            x = self.alg_layers[hop](x)
+            vm = self.v_mix[hop](v.transpose(-1, -2)).transpose(-1, -2)  # (B, N, c_m, 3)
+            xv = torch.matmul(x, vm.unsqueeze(-1)).squeeze(-1)  # (B, N, c_m, 3)
+            xv_proj = self.xv_mix[hop](xv.transpose(-1, -2)).transpose(-1, -2)
+            v = self.v_self[hop](v.transpose(-1, -2)).transpose(-1, -2) + xv_proj
+
+            n_inv = self._node_invariants(s, v, x, xv, self.alg_layers[hop])
+            s = s + self.node_update[hop](n_inv)
+            last_n_inv = n_inv
+
+        assert xv is not None and last_n_inv is not None
+        # Reuse (tr, v_sq, xv_sq) from final hop: v, x, xv were not modified by node_update!
+        final_n_inv = torch.cat((s, last_n_inv[..., s.shape[-1] :]), dim=-1)
+        e_node = self.node_out(final_n_inv).sum(dim=(-2, -1))
+        if self.edge_out is None:
+            return e_node
+
+        # Node-level GEMMs for pairwise O(3) edge invariants (zero 5D edge gathers)
+        v_c = v.permute(0, 2, 1, 3)  # (B, c_v, N, 3)
+        vv_nn = torch.matmul(v_c, v_c.transpose(-1, -2)).permute(0, 2, 3, 1)  # (B, N, N, c_v)
+        vu_nn = torch.matmul(v, u_nn.transpose(-1, -2)).transpose(-1, -2)  # (B, N, N, c_v)
+        # Note: x after alg_layers is NOT guaranteed symmetric; _sym6_from_3x3 is exact for all x.
+        uxu_nn = torch.matmul(_sym6_from_3x3(x), u6_nn.transpose(-1, -2)).transpose(-1, -2)  # (B, N, N, c_m)
+        x_flat = x.reshape(b, n_atoms, self.c_m, 9).permute(0, 2, 1, 3)
+        xt_flat = x.transpose(-1, -2).reshape(b, n_atoms, self.c_m, 9).permute(0, 2, 1, 3)
+        xx_nn = torch.matmul(x_flat, xt_flat.transpose(-1, -2)).permute(0, 2, 3, 1)  # (B, N, N, c_m)
+        xvu_nn = torch.matmul(xv, u_nn.transpose(-1, -2)).transpose(-1, -2)  # (B, N, N, c_m)
+
+        inv_parts = [
+            vv_nn[:, ei, ej, :],
+            vu_nn[:, ei, ej, :],
+            -vu_nn[:, ej, ei, :],   # v_j · u_{ij} = -(v_j · u_{ji})
+            uxu_nn[:, ei, ej, :],
+            uxu_nn[:, ej, ei, :],   # u_{ij}^T X_j u_{ij} = u_{ji}^T X_j u_{ji}
+            xx_nn[:, ei, ej, :],
+            xvu_nn[:, ei, ej, :],
+        ]
+        if self.chiral and self.c_v >= 2:
+            vi01 = v[:, ei, :2, :]
+            u = u_nn[:, ei, ej, :]
+            triple = (torch.linalg.cross(vi01[:, :, 0, :], vi01[:, :, 1, :], dim=-1) * u).sum(dim=-1, keepdim=True)
+            inv_parts.append(triple)
+
+        # Single fused asinh over all edge invariants
+        inv_asinh = torch.asinh(torch.cat(inv_parts, dim=-1))
+        e_feat = torch.cat((rbf, s[:, ei, :], s[:, ej, :], inv_asinh), dim=-1)
+        e_edge = (self.edge_out(e_feat) * env).sum(dim=(-2, -1))
+        return e_node + e_edge
+
+    def _energy_reference(self, R: torch.Tensor) -> torch.Tensor:
         b, n_atoms, _ = R.shape
         ei, ej = self.ei, self.ej
         rij = R[:, ej, :] - R[:, ei, :]  # (B, E, 3)
