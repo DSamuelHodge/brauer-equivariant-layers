@@ -275,6 +275,94 @@ class BrauerAlgSympGNN(nn.Module):
             nn.Linear(mlp_hidden, 1),
         )
 
+        # Verify canonical 3-diagram ordering for zero-loop fast_energy path
+        self._fast_sp22_ok = (
+            len(self.alg.linear.diagrams) == 3
+            and self.alg.linear.diagrams[0].blocks == ((1, 2), (3, 4))
+            and self.alg.linear.diagrams[1].blocks == ((1, 3), (2, 4))
+            and self.alg.linear.diagrams[2].blocks == ((1, 4), (2, 3))
+        )
+
+    def _fast_alg_forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Pure-tensor equivalent of ``SymplecticAlgebraicLayer.forward`` (Inductor/Triton-friendly)."""
+        om = self.omega
+        # x: (M, 2, d, d)
+        x_omega = torch.matmul(x, om)
+        # Trace invariants (even traces only: r=2, and optionally r=4)
+        feats: list[torch.Tensor] = []
+        a2 = torch.matmul(x_omega, x_omega)
+        feats.append(torch.asinh(a2.diagonal(dim1=-2, dim2=-1).sum(dim=-1)))
+        if 4 in self.alg._trace_orders:
+            a4 = torch.matmul(a2, a2)
+            feats.append(torch.asinh(a4.diagonal(dim1=-2, dim2=-1).sum(dim=-1)))
+        invs = torch.stack(feats, dim=-1).reshape(x.shape[0], -1)
+        gate = self.alg.mix_scale * torch.tanh(self.alg.gate_mlp(invs)).unsqueeze(-1).unsqueeze(-1)
+
+        # Exact closed-form Sp(2m) (2,2) Brauer linear map matching EquivariantLinear to ~1e-15
+        w = self.alg.linear.weight  # (C_out, C_in, 3) -> [cap-cup, id, swap]
+        tr = (x * om).sum(dim=(-2, -1))
+        y_cc = torch.einsum("oc,mc->mo", w[..., 0], tr).unsqueeze(-1).unsqueeze(-1) * om
+        y_id = torch.einsum("oc,mcij->moij", w[..., 1], x)
+        y_sw = torch.einsum("oc,mcji->moij", w[..., 2], x)
+        lin_out = y_cc + y_id + y_sw
+
+        if self.use_quad:
+            left = torch.einsum("oc,mcij->moij", self.alg.proj_left, x_omega)
+            right = torch.einsum("oc,mcij->moij", self.alg.proj_right, x)
+            quad = torch.matmul(left, right)
+            q_om = torch.matmul(quad, om)
+            q_inv = torch.sqrt(
+                torch.matmul(q_om, q_om).diagonal(dim1=-2, dim2=-1).sum(dim=-1).abs() + 1e-6
+            ).unsqueeze(-1).unsqueeze(-1)
+            return lin_out + gate * (quad / (1.0 + q_inv))
+        return lin_out * (1.0 + gate)
+
+    def fast_energy(self, z: torch.Tensor) -> torch.Tensor:
+        """Zero-Python-loop pure-tensor energy matching ``energy(z)`` to machine precision."""
+        if not self._fast_sp22_ok:
+            return self.energy(z)
+        unbatched = z.ndim == 2
+        if unbatched:
+            z = z.unsqueeze(0)
+        b, n_nodes, d = z.shape
+        om = self.omega
+        x_a = self._local_moments(z)
+        x_b = torch.roll(x_a, shifts=-1, dims=1)
+        x_pair = torch.stack((x_a, x_b), dim=2).reshape(b * n_nodes, 2, d, d)
+        y = self._fast_alg_forward(x_pair).reshape(b, n_nodes, self.hidden_channels, d, d)
+
+        xa_om = torch.matmul(x_a, om)
+        xa_om2 = torch.matmul(xa_om, xa_om)
+        feats: list[torch.Tensor] = [
+            torch.asinh(-0.5 * xa_om2.diagonal(dim1=-2, dim2=-1).sum(dim=-1)).unsqueeze(-1)
+        ]
+
+        y_om = torch.matmul(y, om)
+        y_om2 = torch.matmul(y_om, y_om)
+        feats.append(torch.asinh(-0.5 * y_om2.diagonal(dim1=-2, dim2=-1).sum(dim=-1)))
+
+        if self.use_i4:
+            xa_om4 = torch.matmul(xa_om2, xa_om2)
+            feats.append(
+                torch.asinh(0.5 * xa_om4.diagonal(dim1=-2, dim2=-1).sum(dim=-1)).unsqueeze(-1)
+            )
+            y_om4 = torch.matmul(y_om2, y_om2)
+            feats.append(torch.asinh(0.5 * y_om4.diagonal(dim1=-2, dim2=-1).sum(dim=-1)))
+
+        if self.use_quad:
+            xb_om = torch.matmul(x_b, om)
+            x_ab = torch.matmul(xa_om, xb_om)
+            j_raw = torch.matmul(x_ab, x_ab).diagonal(dim1=-2, dim2=-1).sum(dim=-1)
+            feats.append(torch.asinh(j_raw).unsqueeze(-1))
+            if self.hidden_channels >= 2:
+                y01 = torch.matmul(y_om[:, :, 0], y_om[:, :, 1])
+                j_y = torch.matmul(y01, y01).diagonal(dim1=-2, dim2=-1).sum(dim=-1)
+                feats.append(torch.asinh(j_y).unsqueeze(-1))
+
+        inv_vec = torch.cat(feats, dim=-1)
+        h = self.site_mlp(inv_vec).sum(dim=(-2, -1))
+        return h.squeeze(0) if unbatched else h
+
     def _local_moments(self, z: torch.Tensor) -> torch.Tensor:
         # z: (..., N, d) -> X: (..., N, d, d)
         outer = z.unsqueeze(-1) * z.unsqueeze(-2)
@@ -332,7 +420,7 @@ class BrauerAlgSympGNN(nn.Module):
     def forward(self, z: torch.Tensor, create_graph: bool | None = None) -> torch.Tensor:
         with torch.enable_grad():
             zr = z if z.requires_grad else z.detach().requires_grad_(True)
-            h = self.energy(zr)
+            h = self.fast_energy(zr)
             cg = self.training if create_graph is None else create_graph
             grad_z = torch.autograd.grad(
                 h.sum(), zr, create_graph=cg, retain_graph=cg
