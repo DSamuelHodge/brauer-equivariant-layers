@@ -305,6 +305,53 @@ def _make_noncanonical_pert(
     return g_eps.to(device=device), form_err
 
 
+def _try_capture_chunk_graph(step_fn, z_template: torch.Tensor, chunk_steps: int):
+    """Capture ``chunk_steps`` iterations of a pure no-grad CUDA step into a CUDA Graph.
+
+    Returns ``(run_chunk_fn, buf)`` if capture succeeds and matches eager, else ``None``.
+    """
+    if not z_template.is_cuda or chunk_steps <= 1:
+        return None
+    try:
+        z_ref = z_template.clone()
+        with torch.no_grad():
+            eager_one = step_fn(z_ref)
+
+        buf = z_template.clone()
+        # Warmup on a side stream before capture (required by PyTorch CUDA Graphs)
+        s = torch.cuda.Stream(device=z_template.device)
+        s.wait_stream(torch.cuda.current_stream(z_template.device))
+        with torch.cuda.stream(s), torch.no_grad():
+            for _ in range(3):
+                buf.copy_(step_fn(buf))
+        torch.cuda.current_stream(z_template.device).wait_stream(s)
+
+        buf.copy_(z_template)
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g), torch.no_grad():
+            for _ in range(chunk_steps):
+                buf.copy_(step_fn(buf))
+
+        # Verify parity on first chunk step using a separate 1-step graph check
+        z_chk = z_template.clone()
+        g1 = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g1), torch.no_grad():
+            z_chk.copy_(step_fn(z_chk))
+        z_chk.copy_(z_template)
+        g1.replay()
+        if not torch.allclose(z_chk, eager_one, atol=1e-11, rtol=1e-11):
+            return None
+
+        def _run_chunk(state: torch.Tensor) -> torch.Tensor:
+            buf.copy_(state)
+            g.replay()
+            return buf.clone()
+
+        return _run_chunk
+    except Exception:
+        return None
+
+
 def _eval_rollout_streaming(
     step_fn,
     z0: torch.Tensor,
@@ -314,6 +361,10 @@ def _eval_rollout_streaming(
     h0: torch.Tensor,
     mu0: torch.Tensor,
     div_thresh: float = 1e6,
+    *,
+    allow_cuda_graph: bool = False,
+    pre_chunk_fn=None,
+    label: str = "",
 ) -> dict:
     """Stream long float64 rollout keeping O(B*N*d) memory and tracking all invariants."""
     rec_set = set(record_steps)
@@ -332,21 +383,67 @@ def _eval_rollout_streaming(
     total_steps = record_steps[-1]
 
     # Sample invariant drift frequently without slowing down 100k loops
-    check_every = max(1, min(50, total_steps // 200))
+    check_every = max(1, min(200, total_steps // 100))
     t_start = time.perf_counter()
-    log_every = max(1, total_steps // 5) if total_steps >= 5000 else total_steps + 1
+    log_every = max(1, total_steps // 5) if total_steps >= 2000 else total_steps + 1
+    next_log = log_every
 
+    # Quick 10-step timing probe for long runs so user sees exact ETA immediately
+    if total_steps >= 2000:
+        _sync(cur.device)
+        tp0 = time.perf_counter()
+        tmp = cur.clone()
+        with torch.no_grad():
+            for _ in range(10):
+                tmp = step_fn(tmp)
+        _sync(cur.device)
+        ms_per_step = (time.perf_counter() - tp0) * 1000.0 / 10.0
+        eta_s = ms_per_step * total_steps / 1000.0
+        tag = f" {label}" if label else ""
+        print(
+            f"    [probe{tag}] {ms_per_step:.2f} ms/step eager -> "
+            f"ETA ~{eta_s:.1f}s ({eta_s/60:.1f}m) for {total_steps:,} steps",
+            flush=True,
+        )
+
+    # Optional CUDA Graph acceleration over contiguous chunks between checkpoints
+    chunk_fn = pre_chunk_fn
+    chunk_size = 50
+    if chunk_fn is None and allow_cuda_graph and cur.is_cuda and total_steps >= 500:
+        chunk_fn = _try_capture_chunk_graph(step_fn, cur, chunk_size)
+    if chunk_fn is not None:
+        _sync(cur.device)
+        tc0 = time.perf_counter()
+        _ = chunk_fn(cur)
+        _sync(cur.device)
+        ms_g = (time.perf_counter() - tc0) * 1000.0 / chunk_size
+        eta_g = ms_g * total_steps / 1000.0
+        print(
+            f"    [cuda-graph] enabled ({chunk_size}-step replay: "
+            f"{ms_g:.3f} ms/step -> ETA ~{eta_g:.1f}s / {eta_g/60:.1f}m)",
+            flush=True,
+        )
+
+    st = 0
     with torch.no_grad():
-        for st in range(1, total_steps + 1):
-            cur = step_fn(cur)
-            if st % log_every == 0:
-                elapsed = time.perf_counter() - t_start
-                print(
-                    f"    [rollout {st:,}/{total_steps:,} | {elapsed:.1f}s | "
-                    f"maxE={max_e:.2e} | maxC={max_c:.2e}]",
-                    flush=True,
+        while st < total_steps:
+            # Advance by chunk_size when CUDA graph is active and no checkpoint lies inside
+            if chunk_fn is not None and (st + chunk_size <= total_steps):
+                nxt_boundary = min(
+                    (k for k in rec_set if k > st), default=total_steps
                 )
-            if st % check_every == 0 or st in rec_set:
+                if st + chunk_size <= nxt_boundary:
+                    cur = chunk_fn(cur)
+                    st += chunk_size
+                else:
+                    cur = step_fn(cur)
+                    st += 1
+            else:
+                cur = step_fn(cur)
+                st += 1
+
+            is_chk = (st % check_every == 0) or (st in rec_set) or (st == total_steps)
+            if is_chk:
                 if not torch.isfinite(cur).all() or cur.abs().max().item() > div_thresh:
                     diverged = True
                     break
@@ -363,6 +460,17 @@ def _eval_rollout_streaming(
                     curve_c.append(rel_c)
                     if st in (100, 1000, total_steps):
                         snaps[st] = cur.clone()
+
+            if st >= next_log:
+                elapsed = time.perf_counter() - t_start
+                eta = elapsed * (total_steps - st) / max(1, st)
+                print(
+                    f"    [rollout {st:,}/{total_steps:,} | {elapsed:.1f}s elapsed | "
+                    f"ETA {eta:.1f}s | maxE={max_e:.2e} | maxC={max_c:.2e}]",
+                    flush=True,
+                )
+                while next_log <= st:
+                    next_log += log_every
 
     if diverged:
         return dict(
@@ -550,9 +658,29 @@ def run_crown_benchmark(
     max_ref_e, max_ref_c = 0.0, 0.0
     h0n = h0_true64.abs().clamp_min(1e-12)
     mu0n = mu0_true64.norm(dim=(-2, -1)).clamp_min(1e-12)
+    # Fixed-iteration zero-sync midpoint (tol=0.0 skips .item() host sync each iter!)
+    ref_step_fn = lambda s: implicit_midpoint_step(rhs_true64, s, dt, max_iters=8, tol=0.0)
+    ref_chunk_fn = _try_capture_chunk_graph(ref_step_fn, cur_ref, 50) if (device.type == "cuda" and steps >= 500) else None
+    if ref_chunk_fn is not None:
+        print(f"Generating ground-truth reference ({steps:,} steps, B={n_rl}) with 50-step CUDA Graph...", flush=True)
+    else:
+        print(f"Generating ground-truth reference ({steps:,} steps, B={n_rl})...", flush=True)
+    ref_log_every = max(1, steps // 5) if steps >= 2000 else steps + 1
+    ref_next_log = ref_log_every
+    st = 0
     with torch.no_grad():
-        for st in range(1, steps + 1):
-            cur_ref = implicit_midpoint_step(rhs_true64, cur_ref, dt, max_iters=10, tol=1e-11)
+        while st < steps:
+            if ref_chunk_fn is not None and (st + 50 <= steps):
+                nxt_b = min((k for k in rec_set if k > st), default=steps)
+                if st + 50 <= nxt_b:
+                    cur_ref = ref_chunk_fn(cur_ref)
+                    st += 50
+                else:
+                    cur_ref = ref_step_fn(cur_ref)
+                    st += 1
+            else:
+                cur_ref = ref_step_fn(cur_ref)
+                st += 1
             if st in rec_set:
                 re = ((sp_lattice_hamiltonian(cur_ref, window=window) - h0_true64).abs() / h0n).mean().item()
                 rc = ((sp_moment_map(cur_ref) - mu0_true64).norm(dim=(-2, -1)) / mu0n).mean().item()
@@ -560,10 +688,21 @@ def run_crown_benchmark(
                 max_ref_c = max(max_ref_c, rc)
                 if st in (100, 1000, steps):
                     true_snaps[st] = cur_ref.clone()
+            if st >= ref_next_log:
+                el = time.perf_counter() - t_ref0
+                eta = el * (steps - st) / max(1, st)
+                print(
+                    f"  [ref {st:,}/{steps:,} | {el:.1f}s elapsed | ETA {eta:.1f}s | "
+                    f"maxE={max_ref_e:.2e} | maxC={max_ref_c:.2e}]",
+                    flush=True,
+                )
+                while ref_next_log <= st:
+                    ref_next_log += ref_log_every
     _sync(device)
     print(
         f"Ground-truth float64 reference ({steps:,} steps, B={n_rl}): "
-        f"{time.perf_counter()-t_ref0:.2f}s | max rel E-drift={max_ref_e:.2e} | max rel Casimir-drift={max_ref_c:.2e}\n"
+        f"{time.perf_counter()-t_ref0:.2f}s | max rel E-drift={max_ref_e:.2e} | max rel Casimir-drift={max_ref_c:.2e}\n",
+        flush=True,
     )
 
     # Canonical Sp(2m) perturbations with exact condition numbers kappa in {1, 2, 5, 10}
@@ -612,6 +751,7 @@ def run_crown_benchmark(
     for name, kind, factory, default_lr, do_sweep in specs:
         best_lr = default_lr
         if do_sweep and lr_sweep:
+            print(f"  [sweep] Tuning LR for {name}...", flush=True)
             lr_res = {}
             sw_ep = max(20, n_ep // 3)
             for cand_lr in sweep_lrs:
@@ -650,6 +790,7 @@ def run_crown_benchmark(
             if device.type == "cuda":
                 torch.cuda.reset_peak_memory_stats(device)
 
+            print(f"  [run] {name} seed {sd_idx+1}/{len(seed_list)} (lr={best_lr:.0e}, {n_ep} ep)...", flush=True)
             t0 = time.perf_counter()
             _train_model(model, kind, z_tr32, dz_tr32, z_seq_tr32, n_ep, best_lr, batch_size)
             _sync(device)
@@ -709,8 +850,9 @@ def run_crown_benchmark(
 
                 s_err = jacobian_symplecticity_error(lambda x, m=model64: m(x), z_te64[:2], omega_full64)
             else:
+                # Zero-sync fixed-iteration implicit midpoint (tol=0.0 eliminates .item() GPU stall)
                 step_fn = (
-                    (lambda s, f=fast_rhs: implicit_midpoint_step(f, s, dt, max_iters=mid_iters, tol=1e-11))
+                    (lambda s, f=fast_rhs: implicit_midpoint_step(f, s, dt, max_iters=8, tol=0.0))
                     if kind == "ode_mid"
                     else (lambda s, f=fast_rhs: rk4_step(f, s, dt))
                 )
@@ -761,10 +903,29 @@ def run_crown_benchmark(
                         omega_full64,
                     )
 
-            # Long float64 rollout
+            # Long float64 rollout: try pure-functional CUDA Graph for ALL models
+            # (falls back cleanly to eager autograd if capture is unsupported).
+            roll_step_fn = step_fn
+            pre_cg = None
+            if is_ham and device.type == "cuda" and kind == "ode_mid" and steps >= 500:
+                func_rhs = make_fast_ham_rhs(model64, omega64, backend="func")
+                cand_step = lambda s, f=func_rhs: implicit_midpoint_step(f, s, dt, max_iters=8, tol=0.0)
+                pre_cg = _try_capture_chunk_graph(cand_step, z0_roll64, 50)
+                if pre_cg is not None:
+                    roll_step_fn = cand_step
+
             t_r0 = time.perf_counter()
             rinfo = _eval_rollout_streaming(
-                step_fn, z0_roll64, record_steps, true_snaps, window, h0_true64, mu0_true64
+                roll_step_fn,
+                z0_roll64,
+                record_steps,
+                true_snaps,
+                window,
+                h0_true64,
+                mu0_true64,
+                allow_cuda_graph=(device.type == "cuda"),
+                pre_chunk_fn=pre_cg,
+                label=f"{name} s{sd}" if sd_idx == 0 else "",
             )
             _sync(device)
             r_elapsed = time.perf_counter() - t_r0
