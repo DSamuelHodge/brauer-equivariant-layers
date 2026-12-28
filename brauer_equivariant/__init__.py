@@ -18,9 +18,15 @@ from .algorithm import (
 from .basis import (
     BasisReduction,
     compute_diagram_gram,
+    lazy_gram_cholesky_reduce,
     reduce_diagram_basis,
     safe_svd,
     standard_svd,
+)
+from .fusion import (
+    FusionStats,
+    fuse_equivariant_layers,
+    prune_diagrams_for_symmetry,
 )
 from .benchmarks import (
     FlopsComparison,
@@ -112,6 +118,11 @@ __all__ = [
     "standard_svd",
     "compute_diagram_gram",
     "reduce_diagram_basis",
+    "lazy_gram_cholesky_reduce",
+    # Monoidal fusion & pruning
+    "FusionStats",
+    "fuse_equivariant_layers",
+    "prune_diagrams_for_symmetry",
     # Dense reference
     "build_partition_matrix",
     "build_symplectic_matrix",
