@@ -1191,26 +1191,49 @@ def make_sp4_cuda_rhs_and_step(
     if kernel == "v4_noncoop":
         return rhs_fn, _step_v4_noncoop
 
-    # Verify v4_coop launch + exact parity against v3b step
+    # Verify v4_noncoop & v4_coop exact parity against v3b step; in "auto" mode pick the faster one.
     z_ref = _step_v3b(z_template)
+    step_err_nc = (_step_v4_noncoop(z_template) - z_ref).abs().max().item()
+    nc_ok = step_err_nc <= 1e-11
+    if not nc_ok and kernel == "v4_noncoop":
+        print(f"    [cuda-ext] v4_noncoop STEP PARITY FAIL: max_err={step_err_nc:.3e}", flush=True)
+        return None
+
     z_try = torch.empty_like(z_template)
     ok_coop = ext.sp4_alg_midpoint_v4_coop_inplace(
         z_template.contiguous(), z_try, mid_buf, gx0_buf, gx1_buf,
         dt, max_iters, False, use_i4, mix_scale, bw0, bw1,
         w_lin, pl, pr, g1_w, g1_b, g2_w, g2_b, s1_w, s1_b, s2_w, s2_b, s3_w,
     )
-    if ok_coop:
-        step_err = (z_try - z_ref).abs().max().item()
-        if step_err <= 1e-11:
-            return rhs_fn, _step_v4_coop
-        print(f"    [cuda-ext] v4_coop STEP PARITY FAIL: max_err={step_err:.3e}; falling back to v4_noncoop", flush=True)
-    elif kernel == "v4_coop":
-        return None
+    coop_ok = ok_coop and (z_try - z_ref).abs().max().item() <= 1e-11
+    if ok_coop and not coop_ok:
+        print(f"    [cuda-ext] v4_coop STEP PARITY FAIL: max_err={(z_try - z_ref).abs().max().item():.3e}", flush=True)
 
-    step_err_nc = (_step_v4_noncoop(z_template) - z_ref).abs().max().item()
-    if step_err_nc <= 1e-11:
+    if kernel == "v4_coop":
+        return (rhs_fn, _step_v4_coop) if coop_ok else None
+    if kernel == "v4_noncoop":
+        return (rhs_fn, _step_v4_noncoop) if nc_ok else None
+
+    # Auto mode: benchmark both valid v4 kernels briefly and return the faster one.
+    if nc_ok and coop_ok:
+        def _ms(fn) -> float:
+            for _ in range(3):
+                _ = fn(z_template)
+            torch.cuda.synchronize(z_template.device)
+            e0 = torch.cuda.Event(enable_timing=True)
+            e1 = torch.cuda.Event(enable_timing=True)
+            e0.record()
+            for _ in range(10):
+                _ = fn(z_template)
+            e1.record()
+            torch.cuda.synchronize(z_template.device)
+            return e0.elapsed_time(e1)
+
+        return rhs_fn, (_step_v4_coop if _ms(_step_v4_coop) < _ms(_step_v4_noncoop) else _step_v4_noncoop)
+    if nc_ok:
         return rhs_fn, _step_v4_noncoop
-    print(f"    [cuda-ext] v4_noncoop STEP PARITY FAIL: max_err={step_err_nc:.3e}; falling back to v3b", flush=True)
+    if coop_ok:
+        return rhs_fn, _step_v4_coop
     return _rhs_v3, _step_v3b
 
 
