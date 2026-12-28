@@ -1,0 +1,113 @@
+{
+  "benchmark_name": "Brauer Rigid-Body Robotics Benchmark v1",
+  "benchmark_id": "brauer-robotics-v1",
+  "schema_version": "1.0.0",
+  "scope_note": "Coupled asymmetric rigid bodies on (R^3 x R^3 x SO(3) x so(3)*)^N with full SPD inertia tensors and 2,000-step Lie-Poisson rollouts. Articulated chains and MuJoCo inverse dynamics are deferred to robotics_v2.",
+  "systems": [
+    {
+      "name": "rigid4",
+      "n_bodies": 4,
+      "n_train": 128,
+      "n_test": 40,
+      "rollout_steps": 2000,
+      "rollout_dt": 0.01
+    },
+    {
+      "name": "rigid6",
+      "n_bodies": 6,
+      "n_train": 128,
+      "n_test": 40,
+      "rollout_steps": 2000,
+      "rollout_dt": 0.01
+    }
+  ],
+  "split_seed": 2026,
+  "units": {
+    "position": "unit length",
+    "energy": "unit energy",
+    "force": "unit energy / unit length",
+    "torque": "unit energy / rad (left-trivialized body frame)"
+  },
+  "training": {
+    "epochs": 40,
+    "batch_size": 16,
+    "optimizer": "torch.optim.Adam",
+    "scheduler": "torch.optim.lr_scheduler.CosineAnnealingLR(T_max=40)",
+    "loss": "MSE(U_norm) + force_weight * MSE(F_norm) + torque_weight * MSE(tau_norm)",
+    "force_weight": 5.0,
+    "torque_weight": 5.0,
+    "grad_clip_max_norm": 10.0,
+    "seeds": [0, 1, 2],
+    "se3_eval_generator_seed": 77
+  },
+  "models": {
+    "brauer_rigid_body_so3": {
+      "display_name": "BrauerRigidBody (chiral SO3, I^w)",
+      "class": "BrauerRigidBodyPotential",
+      "lr": 0.01,
+      "kwargs": {
+        "num_species": 8,
+        "c_s": 12,
+        "c_v": 4,
+        "c_m": 3,
+        "n_rbf": 10,
+        "rcut": 8.0,
+        "cutoff_type": "polynomial",
+        "max_trace_order": 3,
+        "n_hops": 1,
+        "readout": "undirected_edge",
+        "chiral": true,
+        "hidden": 32,
+        "dropout": 0.0,
+        "edge_asinh": true
+      }
+    },
+    "e3nn_rigid_body_gate": {
+      "display_name": "e3nn-Gate SO(3) RigidBody",
+      "class": "E3NNRigidBodyGate",
+      "lr": 0.008,
+      "optional_dependency": "e3nn",
+      "kwargs": {
+        "hidden_s": 12,
+        "hidden_g": 4,
+        "n_rbf": 10,
+        "rcut": 8.0
+      }
+    },
+    "plain_rigid_body_mlp": {
+      "display_name": "Plain RigidBody-MLP (control)",
+      "class": "PlainRigidBodyMLP",
+      "lr": 0.003,
+      "kwargs": {
+        "hidden": 64
+      }
+    }
+  },
+  "invariant_tolerances_float64": {
+    "se3_energy_atol": 1e-11,
+    "se3_force_atol": 1e-11,
+    "se3_torque_atol": 1e-11,
+    "translation_energy_atol": 1e-11,
+    "translation_force_atol": 1e-11,
+    "translation_torque_atol": 1e-11,
+    "permutation_energy_atol": 1e-11,
+    "permutation_force_atol": 1e-11,
+    "permutation_torque_atol": 1e-11,
+    "total_force_conservation_atol": 1e-11,
+    "total_spatial_torque_conservation_atol": 1e-11,
+    "central_fd_force_atol": 1e-7,
+    "central_fd_torque_atol": 1e-7,
+    "central_fd_eps": 1e-6,
+    "chiral_reflection_min_diff": 1e-6,
+    "gravity_so2_atol": 1e-11,
+    "gravity_tilt_min_diff": 1e-5
+  },
+  "rollout_conservation_tolerances_float64": {
+    "max_rel_e_drift": 1e-2,
+    "max_p_drift": 1e-11,
+    "max_l_drift": 1e-11,
+    "free_rotor_casimir_drift": 1e-11,
+    "max_so3_orth_err": 1e-11,
+    "max_so3_det_err": 1e-11
+  }
+}
