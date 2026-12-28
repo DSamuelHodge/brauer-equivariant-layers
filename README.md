@@ -208,12 +208,13 @@ Or run either one-click interactive notebook in **Google Colab** (both auto-sele
 - **Minimal Basis (`Safe-SVD` vs `SVD`), Sparse Top-Pairs & `torch.compile`:** [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/DSamuelHodge/brauer-equivariant-layers/blob/main/notebooks/basis_sparse_compile.ipynb) — [notebooks/basis_sparse_compile.ipynb](notebooks/basis_sparse_compile.ipynb)
 - **Fused Triton Kernels, `e3nn` (MD17 Ethanol) & T4 Scaling:** [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/DSamuelHodge/brauer-equivariant-layers/blob/main/notebooks/e3nn_triton_t4.ipynb) — [notebooks/e3nn_triton_t4.ipynb](notebooks/e3nn_triton_t4.ipynb)
 - **Crown `Sp(2m)` Benchmarks (2,000-step, `k=2` Ablation, Fusion & `Sp(2m)` Triton):** [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/DSamuelHodge/brauer-equivariant-layers/blob/main/notebooks/crown_benchmarks_t4.ipynb) — [notebooks/crown_benchmarks_t4.ipynb](notebooks/crown_benchmarks_t4.ipynb)
+- **64D `Sp(4)` Williamson Moment-Lattice Crown (10,000-step, Fused FP64 CUDA `v3b`, `HenonNet`/SympNets/HNN):** [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/DSamuelHodge/brauer-equivariant-layers/blob/main/notebooks/sp_crown_gpu.ipynb) — [notebooks/sp_crown_gpu.ipynb](notebooks/sp_crown_gpu.ipynb)
 
-Locally, install with `pip install -e ".[notebook]"` for matplotlib plots.
+Locally, install with `pip install -e ".[notebook]"` for matplotlib plots (and `ninja` on CUDA for the fused FP64 `v3b` extension).
 
-**Reproducing the crown `Sp(2m)` results:** All headline tables in `TECHNICAL_NOTE.md` reproduce directly via `python examples/bench_long_horizon_sp.py`, `python examples/bench_e3nn_comparison.py`, and `python examples/audit_precision_and_cost.py` (or their corresponding Colab T4 notebooks linked above). *(Note: Colab badges point to `main`; if a repo is private, authorize GitHub with "Include private repos" in Colab.)*
+**Reproducing the crown `Sp(2m)` results:** All headline tables in `TECHNICAL_NOTE.md` reproduce directly via `python examples/bench_sp_crown.py` (64D Moment-Lattice crown, `--include-ablations` for all 11 models), `python examples/bench_long_horizon_sp.py`, `python examples/bench_e3nn_comparison.py`, and `python examples/audit_precision_and_cost.py` (or their corresponding Colab GPU notebooks linked above). *(Note: Colab badges point to `main`; if a repo is private, authorize GitHub with "Include private repos" in Colab.)*
 
-The test suite (**181 tests**, including 1-to-1 errata tests in `tests/test_errata.py`, fusion/pruning/lazy-Gram tests in `tests/test_fusion_and_pruning.py`, `BrauerSympGNN` + implicit midpoint tests in `tests/test_hybrids.py`, secondary benchmark exactness tests in `tests/test_secondary_benchmarks.py`, and CUDA Triton parity verified live on Tesla T4: `51/51`) verifies:
+The test suite (**190 tests**, including 1-to-1 errata tests in `tests/test_errata.py`, fusion/pruning/lazy-Gram tests in `tests/test_fusion_and_pruning.py`, `BrauerSympGNN` + implicit midpoint tests in `tests/test_hybrids.py`, 64D moment-lattice & `1e-11` fast-grad parity tests in `tests/test_sp_crown.py`, secondary benchmark exactness tests in `tests/test_secondary_benchmarks.py`, and CUDA Triton parity verified live on Tesla T4: `51/51`, plus fused FP64 CUDA `v3b` verified live on NVIDIA L4: `3.11e-14` / `9.77e-15` parity, `0.587–0.704 ms/step`) verifies:
 - Diagram enumeration counts (double factorials, Bell/Stirling numbers, $(l+k)\backslash n$) and planarity.
 - All 4 worked examples from Appendices D & E down to exact cycle notation and $\le 3 \times 10^{-16}$ error.
 - Exhaustive dense-matrix parity across 30 `(group, n, k, l)` configurations (including edge cases $k=0, l=0, n=1, s=0, s=n$).
@@ -236,7 +237,7 @@ brauer-equivariant-layers/
 │   ├── layers.py        # EquivariantLinear, O/Sp/SO/S_n subclasses, SymplecticInvariantActivation, SymplecticChannelMixingActivation, EquivariantMLP
 │   ├── triton_kernels.py # Optional fused Triton kernels (automatic PyTorch CPU fallback)
 │   └── benchmarks.py    # Exact FLOPs, SOCostModel (bytes+launches) & wall-clock benchmarks
-├── tests/               # 154 pytest checks (incl. test_errata.py & test_triton_fallback.py)
+├── tests/               # 190 pytest checks (incl. test_errata.py, test_sp_crown.py & test_triton_fallback.py)
 ├── examples/
 │   ├── demo_and_benchmark.py
 │   ├── train_comparison.py
@@ -245,7 +246,10 @@ brauer-equivariant-layers/
 │   ├── audit_precision_and_cost.py
 │   ├── symplectic_comparison.py  # vs LA-SympNet, G-SympNet, SympGNN, Plain HNN
 │   ├── bench_e3nn_comparison.py  # vs real e3nn (MD17 Ethanol DFT + break-even sweep)
-│   ├── bench_long_horizon_sp.py  # 2,000-step Sp(2m) crown benchmark suite
+│   ├── bench_long_horizon_sp.py  # 2,000-step Sp(2m) chain benchmark suite
+│   ├── bench_sp_crown.py         # 64D Sp(4) Williamson Moment-Lattice crown suite (10k-100k steps)
+│   ├── baselines/sp4_alg_fast.py # Zero-autograd analytic RHS (BrauerAlg & BrauerPair)
+│   ├── baselines/sp4_alg_cuda.py # Fused cooperative-warp FP64 CUDA v3b kernel
 │   ├── bench_high_order_cartesian.py # Degree-4 O(n) polynomial invariants & rank-4 scaling
 │   ├── bench_sn_beyond_1wl.py    # 1-WL-blind regular graphs & ER subgraph counting
 │   └── baselines/symplectic.py
