@@ -94,6 +94,7 @@ class CUDAGraphForceTrainer:
 
         self._sig: tuple | None = None
         self._graph: torch.cuda.CUDAGraph | None = None
+        self._stream: torch.cuda.Stream | None = None
         self._s_R: torch.Tensor | None = None
         self._s_Et: torch.Tensor | None = None
         self._s_Ft: torch.Tensor | None = None
@@ -102,6 +103,17 @@ class CUDAGraphForceTrainer:
         self.n_captures: int = 0
         self.n_replays: int = 0
         self.n_eager_steps: int = 0
+
+    def _get_capture_stream(self, device: torch.device) -> torch.cuda.Stream:
+        """Return a persistent non-default stream so AccumulateGrad stays stream-consistent.
+
+        Warmup, capture, recapture, and eager partial-batch fallback must all execute
+        ``backward()`` on the same stream; otherwise PyTorch caches ``AccumulateGrad``
+        on one stream and emits a cross-stream mismatch warning on subsequent steps.
+        """
+        if self._stream is None or self._stream.device != device:
+            self._stream = torch.cuda.Stream(device=device)
+        return self._stream
 
     def reset_graph(self) -> None:
         self._graph = None
@@ -129,18 +141,22 @@ class CUDAGraphForceTrainer:
         self._s_R = R.detach().clone()
         self._s_Et = Et.detach().clone()
         self._s_Ft = Ft.detach().clone()
-        # Capture on a dedicated side stream after synchronizing the current stream
-        stream = torch.cuda.Stream(device=R.device)
-        stream.wait_stream(torch.cuda.current_stream(R.device))
+        # Warm up AND capture on the exact same persistent side stream so every
+        # parameter's AccumulateGrad node matches across warmup, capture, recapture,
+        # and eager partial-batch fallback.
+        stream = self._get_capture_stream(R.device)
+        cur = torch.cuda.current_stream(R.device)
+        stream.wait_stream(cur)
         with torch.cuda.stream(stream):
             for _ in range(self.warmup_iters):
                 self._backward_step(self._s_R, self._s_Et, self._s_Ft)
-        torch.cuda.current_stream(R.device).wait_stream(stream)
+        cur.wait_stream(stream)
         torch.cuda.synchronize(R.device)
 
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
+        with torch.cuda.graph(graph, stream=stream):
             self._s_loss = self._backward_step(self._s_R, self._s_Et, self._s_Ft)
+        cur.wait_stream(stream)
         torch.cuda.synchronize(R.device)
         self._graph = graph
         self._sig = (R.device, R.dtype, tuple(R.shape))
@@ -157,7 +173,8 @@ class CUDAGraphForceTrainer:
         """Run one forward + force-grad + backward + clip + optimizer step.
 
         If ``is_partial=True`` and a graph is already captured for the primary batch size,
-        falls back to eager for that batch WITHOUT thrashing the captured graph.
+        falls back to eager on the same persistent capture stream (zero dropped samples,
+        zero padding bias, and zero AccumulateGrad stream mismatch).
         Returns ``(loss_value, pre_clip_grad_norm)``.
         """
         can_cg = self.use_cuda_graph and R.device.type == "cuda" and not is_partial
@@ -174,6 +191,17 @@ class CUDAGraphForceTrainer:
             self._graph.replay()
             loss_val = float(self._s_loss.detach().item())
             self.n_replays += 1
+        elif self.use_cuda_graph and R.device.type == "cuda":
+            # Execute eager partial-batch backward on the persistent capture stream so
+            # AccumulateGrad stays bound to a single stream across full and partial batches.
+            stream = self._get_capture_stream(R.device)
+            cur = torch.cuda.current_stream(R.device)
+            stream.wait_stream(cur)
+            with torch.cuda.stream(stream):
+                loss = self._backward_step(R, Et, Ft)
+                loss_val = float(loss.detach().item())
+            cur.wait_stream(stream)
+            self.n_eager_steps += 1
         else:
             loss = self._backward_step(R, Et, Ft)
             loss_val = float(loss.detach().item())
