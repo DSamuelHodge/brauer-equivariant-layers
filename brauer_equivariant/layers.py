@@ -480,6 +480,8 @@ class SymplecticChannelMixingActivation(nn.Module):
         hidden_dim: int | None = None,
         residual: bool = True,
         mix_scale: float = 1.0,
+        skew_pack: bool = True,
+        rank: int | None = None,
     ) -> None:
         super().__init__()
         if n < 2 or n % 2 != 0:
@@ -490,6 +492,8 @@ class SymplecticChannelMixingActivation(nn.Module):
         self.n = int(n)
         self.residual = bool(residual and self.in_channels == self.out_channels)
         self.mix_scale = float(mix_scale)
+        self.skew_pack = bool(skew_pack)
+        self.rank = None if rank is None else int(rank)
 
         if self.k == 0:
             self.bias = nn.Parameter(torch.zeros(self.out_channels))
@@ -499,22 +503,50 @@ class SymplecticChannelMixingActivation(nn.Module):
                 if self.in_channels != self.out_channels
                 else None
             )
+            self.low_rank_u: nn.Parameter | None = None
+            self.low_rank_v: nn.Parameter | None = None
         else:
-            in_feat = self.in_channels * self.in_channels
-            out_feat = self.out_channels * self.in_channels
-            # Compact bottleneck MLP keeps parameter count modest even for C >= 8
-            h = hidden_dim if hidden_dim is not None else max(8, min(16, 2 * self.in_channels))
-            fc1 = nn.Linear(in_feat, h)
-            fc2 = nn.Linear(h, out_feat)
-            nn.init.normal_(fc1.weight, mean=0.0, std=0.2 / math.sqrt(max(1, in_feat)))
-            nn.init.zeros_(fc1.bias)
-            nn.init.normal_(fc2.weight, mean=0.0, std=0.1 / math.sqrt(max(1, h)))
-            nn.init.zeros_(fc2.bias)
-            self.mix_net = nn.Sequential(fc1, nn.SiLU(), fc2)
+            c_in = self.in_channels
+            c_out = self.out_channels
+            # Pack only unique upper-triangular entries when skew_pack=True:
+            # odd k => S is skew-symmetric (C*(C-1)/2 entries); even k => symmetric (C*(C+1)/2).
+            if self.skew_pack:
+                offset = 1 if (self.k % 2 == 1) else 0
+                tri_r, tri_c = torch.triu_indices(c_in, c_in, offset=offset)
+                self.register_buffer("_tri_r", tri_r, persistent=False)
+                self.register_buffer("_tri_c", tri_c, persistent=False)
+                in_feat = int(tri_r.numel())
+            else:
+                in_feat = c_in * c_in
+
+            if self.rank is not None:
+                out_feat = self.rank
+                self.low_rank_u = nn.Parameter(torch.randn(c_out, self.rank) * (0.3 / math.sqrt(max(1, self.rank))))
+                self.low_rank_v = nn.Parameter(torch.randn(c_in, self.rank) * (0.3 / math.sqrt(max(1, c_in))))
+            else:
+                out_feat = c_out * c_in
+                self.low_rank_u = None
+                self.low_rank_v = None
+
+            if in_feat == 0:
+                # Single-channel odd k: S_{0,0} = 0 identically (Prop. 3b rigidity)
+                self.mix_net = None
+                self.const_mix = nn.Parameter(torch.zeros(out_feat))
+            else:
+                h = hidden_dim if hidden_dim is not None else max(8, min(16, 2 * max(c_in, 1)))
+                fc1 = nn.Linear(in_feat, h)
+                fc2 = nn.Linear(h, out_feat)
+                nn.init.normal_(fc1.weight, mean=0.0, std=0.2 / math.sqrt(max(1, in_feat)))
+                nn.init.zeros_(fc1.bias)
+                nn.init.normal_(fc2.weight, mean=0.0, std=0.1 / math.sqrt(max(1, h)))
+                nn.init.zeros_(fc2.bias)
+                self.mix_net = nn.Sequential(fc1, nn.SiLU(), fc2)
+                self.register_parameter("const_mix", None)
+
             self.lin0 = None
             self.register_buffer(
                 "eye_mix",
-                torch.eye(self.out_channels, self.in_channels),
+                torch.eye(c_out, c_in),
                 persistent=False,
             )
 
@@ -531,17 +563,206 @@ class SymplecticChannelMixingActivation(nn.Module):
         x_flat = x.reshape(*prefix, c_in, -1)
         ox_flat = ox.reshape(*prefix, c_in, -1)
         gram = torch.matmul(x_flat, ox_flat.transpose(-1, -2))
-        inv = torch.asinh(gram).reshape(*prefix, c_in * c_in)
+        inv_full = torch.asinh(gram)
 
-        assert self.mix_net is not None
-        # Smoothly bounded deviation prevents RK4 / deep-layer blow-up while breaking ray invariance
-        raw = self.mix_net(inv).reshape(*prefix, c_out, c_in)
-        gamma = (self.mix_scale / math.sqrt(c_in)) * torch.tanh(raw)
+        if self.skew_pack:
+            inv = inv_full[..., self._tri_r, self._tri_c]
+        else:
+            inv = inv_full.reshape(*prefix, c_in * c_in)
+
+        if self.mix_net is None:
+            raw = self.const_mix.expand(*prefix, -1)
+        else:
+            raw = self.mix_net(inv)
+
+        if self.rank is not None:
+            assert self.low_rank_u is not None and self.low_rank_v is not None
+            g_diag = torch.tanh(raw)
+            # U diag(g) V^T -> (*prefix, c_out, c_in)
+            gamma = (self.mix_scale / math.sqrt(c_in)) * torch.einsum(
+                "or,...r,ir->...oi", self.low_rank_u, g_diag, self.low_rank_v
+            )
+        else:
+            gamma = (self.mix_scale / math.sqrt(c_in)) * torch.tanh(
+                raw.reshape(*prefix, c_out, c_in)
+            )
+
         if self.residual:
             gamma = gamma + self.eye_mix.to(dtype=gamma.dtype, device=gamma.device)
 
         mixed = torch.matmul(gamma, x_flat)
         return mixed.reshape(*prefix, c_out, *((self.n,) * self.k))
+
+
+def _apply_omega_right(mat: torch.Tensor, n: int) -> torch.Tensor:
+    """Compute ``mat @ Omega`` matrix-free along the last axis in basis (1, 1', ..., m, m')."""
+    # (mat @ Omega)_{..., 2p} = -mat_{..., 2p+1},  (mat @ Omega)_{..., 2p+1} = mat_{..., 2p}
+    m = n // 2
+    paired = mat.unflatten(-1, (m, 2))
+    even = paired.select(-1, 0)
+    odd = paired.select(-1, 1)
+    return torch.stack((-odd, even), dim=-1).flatten(-2, -1)
+
+
+class SymplecticAlgebraicLayer(nn.Module):
+    """Exact ``Sp(2m)``-equivariant algebraic layer for order ``k = 2`` tensors.
+
+    Beyond linear Brauer maps and Gram gating (which cannot generate ``X Omega X``
+    or degree >= 3 trace invariants from a single order-2 tensor ``X``), this layer
+    augments the linear ``Sp(2m) (2,2)`` map with strictly equivariant generators:
+    1. **Bilinear symplectic matrix product:** ``X_a Omega X_b`` (since
+       ``(g X_a g^T) Omega (g X_b g^T) = g (X_a Omega X_b) g^T``).
+    2. **Higher-degree trace invariants:** ``asinh(tr((X_c Omega)^r))`` for
+       ``r in 1..max_trace_order`` (since ``g X g^T Omega = g (X Omega) g^{-1}``).
+
+    Outputs are smoothly bounded via ``tanh`` gating so Lipschitz constants remain
+    controlled during training and long-horizon ODE rollouts.
+    """
+
+    def __init__(
+        self,
+        n: int,
+        in_channels: int,
+        out_channels: int | None = None,
+        max_trace_order: int = 3,
+        mix_scale: float = 0.5,
+        residual: bool = True,
+    ) -> None:
+        super().__init__()
+        if n < 2 or n % 2 != 0:
+            raise ValueError(f"Sp(n) requires even n >= 2, got n={n}.")
+        self.n = int(n)
+        self.in_channels = int(in_channels)
+        self.out_channels = int(in_channels if out_channels is None else out_channels)
+        self.max_trace_order = int(max(1, max_trace_order))
+        self.mix_scale = float(mix_scale)
+        self.residual = bool(residual and self.in_channels == self.out_channels)
+
+        self.linear = EquivariantLinear(
+            "Sp", n=self.n, k=2, l=2, in_channels=self.in_channels, out_channels=self.out_channels, bias=True
+        )
+        # Learnable channel projections for the quadratic product A Omega B
+        self.proj_left = nn.Parameter(
+            torch.randn(self.out_channels, self.in_channels) * (0.3 / math.sqrt(self.in_channels))
+        )
+        self.proj_right = nn.Parameter(
+            torch.randn(self.out_channels, self.in_channels) * (0.3 / math.sqrt(self.in_channels))
+        )
+        inv_dim = self.in_channels * self.max_trace_order
+        h = max(8, min(24, 2 * inv_dim))
+        self.gate_mlp = nn.Sequential(
+            nn.Linear(inv_dim, h),
+            nn.SiLU(),
+            nn.Linear(h, self.out_channels),
+        )
+        nn.init.normal_(self.gate_mlp[-1].weight, mean=0.0, std=0.1 / math.sqrt(h))
+        nn.init.zeros_(self.gate_mlp[-1].bias)
+
+    def _trace_invariants(self, x_omega: torch.Tensor) -> torch.Tensor:
+        # x_omega: (*prefix, C_in, n, n) -> invariants: (*prefix, C_in * max_trace_order)
+        prefix = x_omega.shape[:-3]
+        feats = []
+        cur = x_omega
+        for r in range(1, self.max_trace_order + 1):
+            if r > 1:
+                cur = torch.matmul(cur, x_omega)
+            tr = cur.diagonal(dim1=-2, dim2=-1).sum(dim=-1)
+            feats.append(torch.asinh(tr))
+        return torch.stack(feats, dim=-1).reshape(*prefix, self.in_channels * self.max_trace_order)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # x: (*prefix, C_in, n, n)
+        x_omega = _apply_omega_right(x, self.n)
+        invs = self._trace_invariants(x_omega)
+        # Gate smoothly in (-mix_scale, +mix_scale)
+        gate = self.mix_scale * torch.tanh(self.gate_mlp(invs)).unsqueeze(-1).unsqueeze(-1)
+
+        # Bilinear symplectic product per output channel: (L X) Omega (R X)
+        # Never apply elementwise nonlinearities to equivariant tensors!
+        # Bound smoothly via strictly Sp(2m)-invariant scalar scaling from tr((Q Omega)^2).
+        left = torch.einsum("oc,...cij->...oij", self.proj_left, x_omega)
+        right = torch.einsum("oc,...cij->...oij", self.proj_right, x)
+        quad = torch.matmul(left, right)
+        q_om = _apply_omega_right(quad, self.n)
+        q_inv = torch.sqrt(
+            torch.matmul(q_om, q_om).diagonal(dim1=-2, dim2=-1).sum(dim=-1).abs() + 1e-6
+        ).unsqueeze(-1).unsqueeze(-1)
+        quad_bounded = quad / (1.0 + q_inv)
+
+        out = self.linear(x) + gate * quad_bounded
+        if self.residual:
+            out = out + x
+        return out
+
+
+class OrthogonalAlgebraicLayer(nn.Module):
+    """Exact ``O(n)``-equivariant algebraic layer for order ``k = 2`` tensors.
+
+    Augments linear ``O(n) (2,2)`` Brauer maps with matrix products ``(L X)(R X)^T``
+    and higher-degree trace invariants ``asinh(tr(X^r))`` (``r = 1..max_trace_order``),
+    bounded smoothly via ``tanh`` gating.
+    """
+
+    def __init__(
+        self,
+        n: int,
+        in_channels: int,
+        out_channels: int | None = None,
+        max_trace_order: int = 3,
+        mix_scale: float = 0.5,
+        residual: bool = True,
+    ) -> None:
+        super().__init__()
+        self.n = int(n)
+        self.in_channels = int(in_channels)
+        self.out_channels = int(in_channels if out_channels is None else out_channels)
+        self.max_trace_order = int(max(1, max_trace_order))
+        self.mix_scale = float(mix_scale)
+        self.residual = bool(residual and self.in_channels == self.out_channels)
+
+        self.linear = EquivariantLinear(
+            "O", n=self.n, k=2, l=2, in_channels=self.in_channels, out_channels=self.out_channels, bias=True
+        )
+        self.proj_left = nn.Parameter(
+            torch.randn(self.out_channels, self.in_channels) * (0.3 / math.sqrt(self.in_channels))
+        )
+        self.proj_right = nn.Parameter(
+            torch.randn(self.out_channels, self.in_channels) * (0.3 / math.sqrt(self.in_channels))
+        )
+        inv_dim = self.in_channels * self.max_trace_order
+        h = max(8, min(24, 2 * inv_dim))
+        self.gate_mlp = nn.Sequential(
+            nn.Linear(inv_dim, h),
+            nn.SiLU(),
+            nn.Linear(h, self.out_channels),
+        )
+        nn.init.normal_(self.gate_mlp[-1].weight, mean=0.0, std=0.1 / math.sqrt(h))
+        nn.init.zeros_(self.gate_mlp[-1].bias)
+
+    def _trace_invariants(self, x: torch.Tensor) -> torch.Tensor:
+        prefix = x.shape[:-3]
+        feats = []
+        cur = x
+        for r in range(1, self.max_trace_order + 1):
+            if r > 1:
+                cur = torch.matmul(cur, x)
+            tr = cur.diagonal(dim1=-2, dim2=-1).sum(dim=-1)
+            feats.append(torch.asinh(tr))
+        return torch.stack(feats, dim=-1).reshape(*prefix, self.in_channels * self.max_trace_order)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        invs = self._trace_invariants(x)
+        gate = self.mix_scale * torch.tanh(self.gate_mlp(invs)).unsqueeze(-1).unsqueeze(-1)
+        left = torch.einsum("oc,...cij->...oij", self.proj_left, x)
+        right = torch.einsum("oc,...cij->...oij", self.proj_right, x)
+        # Bound smoothly using the strictly O(n)-invariant Frobenius norm (never elementwise!).
+        quad = torch.matmul(left, right.transpose(-1, -2))
+        q_norm = torch.sqrt((quad * quad).sum(dim=(-2, -1), keepdim=True) + 1e-6)
+        quad_bounded = quad / (1.0 + q_norm)
+        out = self.linear(x) + gate * quad_bounded
+        if self.residual:
+            out = out + x
+        return out
 
 
 class EquivariantMLP(nn.Module):
