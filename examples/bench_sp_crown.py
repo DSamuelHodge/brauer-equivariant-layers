@@ -46,6 +46,10 @@ from baselines.hybrids import (
     BrauerSympGNN,
     implicit_midpoint_step,
 )
+from baselines.sp4_alg_fast import (
+    make_brauer_pair_fast_rhs,
+    make_sp4_alg_analytic_rhs,
+)
 from baselines.symplectic import (
     GSympNet,
     HenonNet,
@@ -168,14 +172,29 @@ def sp_lattice_rhs(
 def make_fast_ham_rhs(model: nn.Module, omega: torch.Tensor, backend: str = "auto"):
     """Build a zero-graph-overhead Hamiltonian RHS callable.
 
-    Uses ``model.fast_energy`` when available (eliminates ``EquivariantLinear``
-    Python diagram loops so Inductor emits fused Triton kernels cleanly).
-    Supports ``backend="func"`` (``torch.func.grad``, required inside ``jacrev``
-    and ``torch.compile``) and ``backend="autograd"`` (detached ``autograd.grad``).
+    Priority when ``backend="auto"``:
+      1. Exact analytic RHS (NO autograd, NO functorch — pure forward tensor graph
+         that Inductor fuses directly into Triton kernels!) for ``BrauerAlgSympGNN``
+         (``mode in {"full", "trace_r2"}``, ``node_dim=4, hidden_channels=2``) and
+         ``BrauerSympGNN``.
+      2. Detached ``autograd.grad`` fallback for other models.
+    When ``backend="func"`` (required inside ``torch.func.jacrev``), uses
+    ``torch.func.grad`` over ``fast_energy`` / ``energy``.
     """
+    if backend == "auto":
+        if (
+            isinstance(model, BrauerAlgSympGNN)
+            and model.node_dim == 4
+            and model.hidden_channels == 2
+            and model.mode in ("full", "trace_r2")
+            and model._fast_sp22_ok
+        ):
+            return make_sp4_alg_analytic_rhs(model)
+        if isinstance(model, BrauerSympGNN) and model.node_dim == 4:
+            return make_brauer_pair_fast_rhs(model, omega)
+
     energy_fn = model.fast_energy if hasattr(model, "fast_energy") else model.energy
-    use_func = backend == "func"
-    if use_func:
+    if backend == "func":
         def _total_energy(z_in: torch.Tensor) -> torch.Tensor:
             return energy_fn(z_in).sum()
 
@@ -361,11 +380,10 @@ def _select_fastest_cuda_step(step_eager, rhs_eager, z_template: torch.Tensor, d
                 _sync(z_template.device)
                 c_ms = (time.perf_counter() - t0) * 1000.0 / chunk_steps
                 if c_ms < best_ms:
-                    # Verify 1-step numerical parity against eager midpoint step
                     with torch.no_grad():
                         if torch.allclose(c_step(z_template), step_eager(z_template), atol=1e-10, rtol=1e-10):
                             best_step, best_chunk, best_ms = c_step, c_chunk, c_ms
-                            best_tag = f"inductor+cuda-graph({chunk_steps})"
+                            best_tag = f"inductor(triton)+cuda-graph({chunk_steps})"
 
     if best_chunk is not None:
         tag = f" {label}" if label else ""
@@ -636,6 +654,7 @@ def run_crown_benchmark(
     n_roll: int | None = None,
     batch_size: int = 64,
     lr_sweep: bool = True,
+    include_ablations: bool = False,
     window: int = 4,
     json_out: str | None = None,
 ) -> dict:
@@ -791,20 +810,26 @@ def run_crown_benchmark(
 
     edges = ring_window_edges(N)
 
-    # Model lineup: (display_name, kind, factory, default_lr, is_discrete_sweep)
+    # Default lineup: winning Brauer models + strongest baselines.
+    # Pass include_ablations=True (or --include-ablations) to re-run inferior controls.
     specs = [
         ("BrauerAlg (full)",     "ode_mid", lambda om: BrauerAlgSympGNN(n_dim, om, window=window, hidden_channels=2, mlp_hidden=24, mode="full"),      0.015, False),
-        ("BrauerAlg (no_quad)",  "ode_mid", lambda om: BrauerAlgSympGNN(n_dim, om, window=window, hidden_channels=2, mlp_hidden=24, mode="no_quad"),   0.015, False),
         ("BrauerAlg (trace_r2)", "ode_mid", lambda om: BrauerAlgSympGNN(n_dim, om, window=window, hidden_channels=2, mlp_hidden=24, mode="trace_r2"),  0.015, False),
-        ("BrauerAlg (no_alg)",   "ode_mid", lambda om: BrauerAlgSympGNN(n_dim, om, window=window, hidden_channels=2, mlp_hidden=24, mode="no_alg"),    0.015, False),
-        ("BrauerPair (w_ij)",    "ode_mid", lambda om: BrauerSympGNN(n_dim, om, edge_index=edges, hidden=24, num_inv_channels=4),                       0.015, False),
-        ("BrauerDir (SkewMix)",  "ode_rk4", lambda om: _BrauerDirSkew(n_dim, N, hidden=8),                                                              0.015, False),
+    ]
+    if include_ablations:
+        specs.extend([
+            ("BrauerAlg (no_quad)",  "ode_mid", lambda om: BrauerAlgSympGNN(n_dim, om, window=window, hidden_channels=2, mlp_hidden=24, mode="no_quad"),   0.015, False),
+            ("BrauerAlg (no_alg)",   "ode_mid", lambda om: BrauerAlgSympGNN(n_dim, om, window=window, hidden_channels=2, mlp_hidden=24, mode="no_alg"),    0.015, False),
+            ("BrauerPair (w_ij)",    "ode_mid", lambda om: BrauerSympGNN(n_dim, om, edge_index=edges, hidden=24, num_inv_channels=4),                       0.015, False),
+            ("BrauerDir (SkewMix)",  "ode_rk4", lambda om: _BrauerDirSkew(n_dim, N, hidden=8),                                                              0.015, False),
+        ])
+    specs.extend([
         ("WindowSympGNN (Mid)",  "ode_mid", lambda om: WindowSympGNN(n_dim, om, window=window, hidden=32),                                              0.010, False),
         ("HenonNet (Burby'20)",  "map",     lambda om: HenonNet(half_dim=phase_dim // 2, num_blocks=2, width=32),                                       0.003, True),
         ("LA-SympNet (Jin'20)",  "map",     lambda om: LASympNet(half_dim=phase_dim // 2, num_layers=6, num_sublayers=2),                               0.003, True),
         ("G-SympNet (Jin'20)",   "map",     lambda om: GSympNet(half_dim=phase_dim // 2, num_layers=6, width=32),                                       0.003, True),
         ("Plain HNN (Mid)",      "ode_mid", lambda om: PlainHNN(phase_dim, om, hidden=48),                                                              0.010, False),
-    ]
+    ])
 
     sweep_lrs = (1e-3, 3e-3, 1e-2)
     sweep_log: dict[str, dict[str, float]] = {}
@@ -975,15 +1000,24 @@ def run_crown_benchmark(
                         omega_full64,
                     )
 
-            # Long float64 rollout: auto-select fastest verified Inductor+CUDA-Graph vs CUDA-Graph vs eager
+            # Long float64 rollout: auto-select fastest verified Inductor(Triton)+CUDA-Graph
+            # over the zero-autograd analytic RHS (falls back cleanly to CUDA-Graph / eager).
             roll_step_fn = step_fn
             pre_cg = None
             if device.type == "cuda" and steps >= 500:
                 if is_ham and kind == "ode_mid":
-                    func_rhs = make_fast_ham_rhs(model64, omega64, backend="func")
-                    cand_step = lambda s, f=func_rhs: implicit_midpoint_step(f, s, dt, max_iters=mid_iters, tol=0.0)
+                    # fast_rhs is ALREADY exact zero-autograd analytic for BrauerAlg (full/trace_r2)
+                    # and BrauerPair! For WindowSympGNN/PlainHNN, fall back to pure torch.func.grad.
+                    is_analytic = (
+                        isinstance(model64, BrauerAlgSympGNN)
+                        and model64.node_dim == 4
+                        and model64.hidden_channels == 2
+                        and model64.mode in ("full", "trace_r2")
+                    ) or (isinstance(model64, BrauerSympGNN) and model64.node_dim == 4)
+                    cand_rhs = fast_rhs if is_analytic else make_fast_ham_rhs(model64, omega64, backend="func")
+                    cand_step = lambda s, f=cand_rhs: implicit_midpoint_step(f, s, dt, max_iters=mid_iters, tol=0.0)
                     roll_step_fn, pre_cg = _select_fastest_cuda_step(
-                        cand_step, func_rhs, z0_roll64, dt, mid_iters, 50,
+                        cand_step, cand_rhs, z0_roll64, dt, mid_iters, 50,
                         is_mid=True, label=f"{name} s{sd}" if sd_idx == 0 else "",
                     )
                     if pre_cg is None:
@@ -1154,6 +1188,7 @@ def main() -> None:
     ap.add_argument("--seeds", type=str, default=None, help="Comma-separated seeds, e.g. 0,1,2")
     ap.add_argument("--epochs", type=int, default=None)
     ap.add_argument("--no-lr-sweep", action="store_true")
+    ap.add_argument("--include-ablations", action="store_true", help="Also run no_quad/no_alg/BrauerPair/BrauerDir controls")
     ap.add_argument("--json-out", type=str, default=None)
     args = ap.parse_args()
 
@@ -1166,6 +1201,7 @@ def main() -> None:
         seeds=seeds,
         epochs=args.epochs,
         lr_sweep=not args.no_lr_sweep,
+        include_ablations=args.include_ablations,
         json_out=args.json_out,
     )
 

@@ -183,9 +183,12 @@ def test_brauer_alg_sympgnn_equivariance_and_fast_grad_parity(mode: str) -> None
         rtol=1e-11,
     )
 
-    # 3. Hard float64 parity check: fast_energy, torch.func.grad & detached autograd < 1e-11
+    # 3. Hard float64 parity check: fast_energy, analytic RHS, torch.func.grad & autograd < 1e-11
     torch.testing.assert_close(model.fast_energy(z), model.energy(z), atol=1e-12, rtol=1e-12)
     rhs_auto = model(z, create_graph=False)
+    torch.testing.assert_close(
+        make_fast_ham_rhs(model, omega, backend="auto")(z), rhs_auto, atol=1e-11, rtol=1e-11
+    )
     torch.testing.assert_close(
         make_fast_ham_rhs(model, omega, backend="func")(z), rhs_auto, atol=1e-11, rtol=1e-11
     )
