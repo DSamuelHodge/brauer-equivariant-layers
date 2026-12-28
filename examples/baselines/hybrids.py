@@ -275,12 +275,12 @@ class BrauerAlgSympGNN(nn.Module):
             nn.Linear(mlp_hidden, 1),
         )
 
-        # Verify canonical 3-diagram ordering for zero-loop fast_energy path
+        # Verify canonical 0-indexed 3-diagram ordering for zero-loop fast_energy path
         self._fast_sp22_ok = (
             len(self.alg.linear.diagrams) == 3
-            and self.alg.linear.diagrams[0].blocks == ((1, 2), (3, 4))
-            and self.alg.linear.diagrams[1].blocks == ((1, 3), (2, 4))
-            and self.alg.linear.diagrams[2].blocks == ((1, 4), (2, 3))
+            and self.alg.linear.diagrams[0].blocks == ((0, 1), (2, 3))
+            and self.alg.linear.diagrams[1].blocks == ((0, 2), (1, 3))
+            and self.alg.linear.diagrams[2].blocks == ((0, 3), (1, 2))
         )
 
     def _fast_alg_forward(self, x: torch.Tensor) -> torch.Tensor:

@@ -46,7 +46,10 @@ from baselines.hybrids import (
     BrauerSympGNN,
     implicit_midpoint_step,
 )
-from baselines.sp4_alg_cuda import make_sp4_cuda_rhs_and_step
+from baselines.sp4_alg_cuda import (
+    benchmark_sp4_cuda_kernels,
+    make_sp4_cuda_rhs_and_step,
+)
 from baselines.sp4_alg_fast import (
     make_brauer_pair_fast_rhs,
     make_sp4_alg_analytic_rhs,
@@ -659,6 +662,8 @@ def run_crown_benchmark(
     batch_size: int = 64,
     lr_sweep: bool = True,
     include_ablations: bool = False,
+    cuda_kernel: str = "auto",
+    compare_cuda_kernels: bool = False,
     window: int = 4,
     json_out: str | None = None,
 ) -> dict:
@@ -1019,7 +1024,18 @@ def run_crown_benchmark(
                         and model64.hidden_channels == 2
                         and model64.mode in ("full", "trace_r2")
                     ):
-                        cuda_pair = make_sp4_cuda_rhs_and_step(model64, z0_roll64, dt, mid_iters)
+                        cuda_pair = make_sp4_cuda_rhs_and_step(
+                            model64, z0_roll64, dt, mid_iters, kernel=cuda_kernel
+                        )
+                        if compare_cuda_kernels and sd_idx == 0:
+                            kstats = benchmark_sp4_cuda_kernels(model64, z0_roll64, dt=dt, max_iters=mid_iters)
+                            print(f"    [cuda-compare {name}]", flush=True)
+                            for kn, ks in kstats.items():
+                                print(
+                                    f"      {kn:12s}: {ks['ms_per_step']:.3f} ms/step | "
+                                    f"rhs_err={ks['rhs_parity']:.2e} | step_err={ks['step_parity']:.2e}",
+                                    flush=True,
+                                )
 
                     if cuda_pair is not None:
                         _, cuda_step = cuda_pair
@@ -1031,10 +1047,10 @@ def run_crown_benchmark(
                             _ = cuda_cg(z0_roll64)
                             _sync(device)
                             ms_c = (time.perf_counter() - t0) * 1000.0 / 50.0
-                            print(f"    [accel {name} s{sd}] fused-cuda-ext+cuda-graph(50): {ms_c:.3f} ms/step", flush=True)
+                            print(f"    [accel {name} s{sd}] fused-cuda({cuda_kernel})+cuda-graph(50): {ms_c:.3f} ms/step", flush=True)
                         else:
                             roll_step_fn = cuda_step
-                            print(f"    [accel {name} s{sd}] fused-cuda-ext (eager loop)", flush=True)
+                            print(f"    [accel {name} s{sd}] fused-cuda({cuda_kernel}) (eager loop)", flush=True)
                     else:
                         is_analytic = (isinstance(model64, BrauerSympGNN) and model64.node_dim == 4)
                         cand_rhs = fast_rhs if is_analytic else make_fast_ham_rhs(model64, omega64, backend="func")
@@ -1212,6 +1228,8 @@ def main() -> None:
     ap.add_argument("--epochs", type=int, default=None)
     ap.add_argument("--no-lr-sweep", action="store_true")
     ap.add_argument("--include-ablations", action="store_true", help="Also run no_quad/no_alg/BrauerPair/BrauerDir controls")
+    ap.add_argument("--cuda-kernel", choices=("auto", "v3b", "v4_noncoop", "v4_coop"), default="auto")
+    ap.add_argument("--compare-cuda-kernels", action="store_true", help="Benchmark v3b vs v4_noncoop vs v4_coop on CUDA")
     ap.add_argument("--json-out", type=str, default=None)
     args = ap.parse_args()
 
@@ -1225,6 +1243,8 @@ def main() -> None:
         epochs=args.epochs,
         lr_sweep=not args.no_lr_sweep,
         include_ablations=args.include_ablations,
+        cuda_kernel=args.cuda_kernel,
+        compare_cuda_kernels=args.compare_cuda_kernels,
         json_out=args.json_out,
     )
 
