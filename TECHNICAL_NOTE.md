@@ -475,6 +475,62 @@ PR #14 fixes arbitrary leading batch dimensions `(*prefix, C_in, n, ..., n)` in 
 
 *Key findings & honest calibration:* At `n_train=1000`, parameter-matched `BrauerAlg O(3) 1h-edge` (`10,240` params) reduces force MAE by **19.6%** vs compact 1-layer `e3nn (0e+1o+2e)` (`1.544` vs `1.920`) and **4.7%** vs 2-layer NequIP-style `e3nn-Gate (lmax=2, 2L)` (`1.544` vs `1.621`) while using **3.1× fewer parameters**, **1.45× less wall-clock time** (`109.4s` vs `158.4s`), and **1.82× less VRAM** (`51.9` vs `94.7 MB`). Even `1h-node` (`6,623` params, 34% smaller) matches compact `e3nn` on force MAE (`1.916` vs `1.920`). At low data (`n_train=160`), compact 1-layer `e3nn` still wins (`4.182` vs `7.706`), while `1h-edge` outperforms `e3nn-Gate` on both energy and forces (`1.951/7.706` vs `2.851/7.798`). *Caveat:* These results do **not** claim SOTA against full multi-layer production potentials (MACE, Allegro, NequIP with Bessel envelopes, `lmax >= 3`, and longer training schedules); `e3nn-Gate` edges `1h-edge` on `E-MAE` (`0.587` vs `0.747`) at `n=1000`, and chiral molecules require enabling the `SO(3)` triple-product channel (`chiral=True`). *(Note: `2h-edge` at `lr=0.008` timed out past Colab's 3-minute client limit; an earlier `lr=0.004` run on the same split completed in `159.9s`, `64.4 MB`, `E=0.687`, `F=2.277`, `Eq=5.38e-05`.)*
 
+### 6.11 Stage 2 Molecular Optimizations: Undirected $E/2$ Readout, $C^2$ Neighbor Lists, CUDA Graphs & `asinh` Diagnostic (Tesla T4)
+
+Stage 2 (PRs #16–#18, **231/231** pytest passing on Windows CPU, Colab Linux CPU, and Tesla T4) targets memory, cutoff smoothness, and kernel-launch overhead while preserving exact mathematical invariants (`SO(3)`, `O(3)` / chiral `det = -1`, `T(3)`, same-species `S_N`, `sum F_i = 0`, `sum r_i x F_i = 0`, central-FD `F = -grad E`, and `float64` parity `1e-14`–`1e-17`).
+
+**1. Undirected $E/2$ Pair Readout (PR #16), Factored `edge_w1` (PR #18) & Sparse Neighbor Lists (PR #17).** `readout="undirected_edge"` evaluates strictly pair-symmetric invariants on the $P = N(N-1)/2$ unordered pairs $i < j$ (identical `10,240` params; exact `float64` parity vs `0.5 * sum_{i != j}` reference for `1h`, `2h`, and `chiral=True`). `neighbor_list=True` adds detached `torch.cdist` sparse active edges with a $C^2$ quintic polynomial envelope (`cutoff_type="polynomial"`, $f(r_c)=f'(r_c)=f''(r_c)=0$); across $r = r_c \pm 10^{-5}$ on an isolated dimer, `cosine` ($C^1$) gives `dE=2.53e-12, dF=5.06e-07, ddF=5.06e-02`, whereas `polynomial` ($C^2$) gives `dE=7.63e-17, dF=1.54e-11, ddF=3.08e-06` (**16,400× smoother Hessian**). Factored dense `edge_w1`/`hop_w` eliminates $O(N^2)$ `s_i/s_j` gathers, `cat`, `zeros`, and `index_put_`, and dipole projections use direct `matmul(W, v)`.
+
+*Single-step Tesla T4 (`PyTorch 2.14.1+cu130`, `float32`, `saved_mb` kept strictly separate from `peak_alloc_mb`):*
+
+| System (`B`, density) | Variant | Sync `tot` (ms) | `saved` (MB) | `peak_alloc` (MB) |
+|---|---|---:|---:|---:|
+| Ethanol (`N=9, B=64`, 100%) | `1h-edge (ref)` | `45.61` | `33.90` | `52.10` |
+| Ethanol (`N=9, B=64`, 100%) | `1h-edge (v3 fast)` | `47.69` | `28.81` | `47.44` |
+| Ethanol (`N=9, B=64`, 100%) | **`1h-undir (v3 E/2)`** | `49.16` | **`23.29`** (`-31.3%`) | **`42.14`** (`-19.1%`) |
+| Ethanol (`N=9, B=64`, 100%) | `e3nn-Gate (2L)` *(async)* | `71.18` | — | `95.10` |
+| Aspirin (`N=21, B=64`, 97%) | `1h-edge (ref)` | `46.97` | `175.48` | `204.95` |
+| Aspirin (`N=21, B=64`, 97%) | `1h-edge (v3 fast)` | `50.75` | `143.07` | `172.67` |
+| Aspirin (`N=21, B=64`, 97%) | **`1h-undir (v3 E/2)`** | `48.87` | **`110.86`** (`-36.8%`) | **`139.45`** (`-32.0%`) |
+| Aspirin (`N=21, B=64`, 97%) | `e3nn-Gate (2L)` *(async)* | `127.17` | — | `474.52` |
+| Sparse48 (`N=48, B=8`, 19.7%) | `1h-edge (ref)` | `46.66` | `112.19` | `140.45` |
+| Sparse48 (`N=48, B=8`, 19.7%) | `1h-undir (v3 E/2)` | `47.83` | `68.09` | `93.64` |
+| Sparse48 (`N=48, B=8`, 19.7%) | **`1h-undir (nl, poly)`** | `70.20` | **`19.63`** (`-82.5%`) | **`38.92`** (`-72.3%`) |
+
+*(Note: real MD17 Aspirin densities at `rcut = 3.0 / 3.5 / 4.0 / 4.5 / 5.0 / 6.0 Å` are `34.3% / 42.9% / 52.4% / 61.5% / 72.0% / 86.1%`. On CPU Sparse48 at `16.7%` density, `nl poly` is `316.04 ms` vs `488.86 ms` all-pairs [`1.55×`] and `899.17 ms` ref [`2.85×`].)*
+
+**2. Launch-Wall Diagnosis: `torch.compile` (Inference) & `CUDAGraph` (Full `create_graph=True` Training).** Eager T4 latency stayed flat at `~46–49 ms` from `N=9` to `N=48`—demonstrating that eager training is Python/kernel-launch bound. On `PyTorch 2.14.1+cu130`, `torch.compile(mode="default")` raises `RuntimeError: torch.compile with aot_autograd does not currently support double backward` for `create_graph=True` training, **but accelerates inference by `2.3×–3.5×`:** Ethanol `E-only` `5.862 -> 1.799 ms` (`3.26×`), `E+F` `17.442 -> 5.018 ms` (`3.48×`); Aspirin `E-only` `5.928 -> 1.902 ms` (`3.12×`), `E+F` `16.961 -> 7.302 ms` (`2.32×`). For static-shape **training** (`fwd + F-grad + bwd, create_graph=True`), **`torch.cuda.CUDAGraph`** achieves **`loss_err = 0.0e+00`** bitwise parity:
+
+| System (`B=64`) | Model | Eager (ms) | **CUDA Graph (ms)** | Speedup | vs `e3nn-Gate` |
+|---|---|---:|---:|---:|---:|
+| Ethanol (`N=9`) | `1h-node (v3 fast)` | `34.26` | **`8.60`** | `4.0×` | `2.81×` faster |
+| Ethanol (`N=9`) | `1h-edge (v3 fast)` | `48.98` | **`10.99`** | `4.5×` | `2.20×` faster |
+| Ethanol (`N=9`) | **`1h-undir (v3 E/2)`** | `64.58` | **`10.79`** | **`6.0×`** | **`2.24×` faster** |
+| Ethanol (`N=9`) | `e3nn-Gate (2L)` | `70.54` | `24.17` | `2.9×` | `1.00×` |
+| Aspirin (`N=21`) | `1h-node (v3 fast)` | `34.85` | **`11.48`** | `3.0×` | `11.17×` faster |
+| Aspirin (`N=21`) | `1h-edge (v3 fast)` | `55.10` | **`20.07`** | `2.7×` | `6.39×` faster |
+| Aspirin (`N=21`) | **`1h-undir (v3 E/2)`** | `52.34` | **`18.20`** | **`2.9×`** | **`7.05×` faster** |
+| Aspirin (`N=21`) | `e3nn-Gate (2L)` | `127.67` | `128.24` | `1.0×` *(compute bound)* | `1.00×` |
+
+**3. Real MD17 Accuracy (CUDA Graph, Tesla T4) & Edge-`asinh` Ablation.**
+
+*MD17 Ethanol (`n_train=1000, n_test=200, 120 ep, bs=64, seeds=(0,1,2)`):*
+
+| Model | Params | Time/seed | E-MAE | F-MAE | gOOD F | `EqRMSE` | Tail `‖g‖` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `1h-edge (v3, cos, asinh)` | `10,240` | `19.8 s` | `0.798 ± 0.167` | `1.724 ± 0.147` | `1.723 ± 0.143` | `5.52e-05` | `42.5` |
+| `1h-undir (cos, asinh)` | `10,240` | `19.8 s` | `0.759 ± 0.016` | `1.688 ± 0.069` | `1.682 ± 0.069` | `5.41e-05` | `41.3` |
+| **`1h-undir (poly C², asinh)`** | **`10,240`** | **`20.1 s`** | `0.663 ± 0.032` | **`1.446 ± 0.039`** | **`1.446 ± 0.042`** | `5.37e-05` | **`31.3`** |
+| `1h-undir (cos, no-asinh)` | `10,240` | `19.7 s` | **`0.525 ± 0.129`** | `1.484 ± 0.145` | `1.480 ± 0.146` | `5.54e-05` | `34.2` |
+| `1h-undir (poly C², no-asinh)` | `10,240` | `20.0 s` | `0.733 ± 0.098` | `1.539 ± 0.143` | `1.532 ± 0.130` | `5.25e-05` | `40.0` |
+| `e3nn-Gate (lmax=2, 2L)` | `32,201` | `47.8 s` | `0.711 ± 0.145` | `1.764 ± 0.200` | `1.768 ± 0.208` | `4.67e-05` | `26.4` |
+
+*MD17 Aspirin (`N=21, n_train=1000, n_test=200, 60 ep, bs=64, seed=0`):* **`1h-undir (poly C², CG)`** `17.9 s | E=1.814 | F=3.419 | gOOD=3.428 | Eq=1.01e-04` vs `1h-undir (nl poly5, eager, 72.0% density)` `50.5 s | E=1.867 | F=3.984 | gOOD=3.995 | Eq=1.01e-04` vs `e3nn-Gate (2L, CG)` `121.8 s | E=2.613 | F=5.409 | gOOD=5.445 | Eq=8.81e-05` (**`6.80×` faster, `3.14×` fewer params, `-30.6%` E-MAE, `-36.8%` F-MAE**).
+
+*Edge-`asinh` diagnostic (`asinh=True` retained as default).* On the trained Ethanol test split, pre-`asinh` features stay bounded (`0.0% > 5.0`), with `max|x| = 2.243` (`asinh=True`) vs `3.033` (`asinh=False`, where `>1.0` fraction grows up to `21.5%`, e.g. `v_i·v_j` `1.28 -> 2.54` and `(xv_i - xv_j)·u` `0.59 -> 1.77`). On the winning `poly C²` envelope, removing `edge_asinh` degrades accuracy, variance, and gradient norm (`E: 0.663±0.032 -> 0.733±0.098`, `F: 1.446±0.039 -> 1.539±0.143`, `gn: 31.3 -> 40.0`); `edge_asinh=True` is therefore kept as the default, with `edge_asinh=False` exposed for controlled ablations.
+
+*Same-harness invariant audit.* All `BrauerAlg` variants (`1h-edge v3`, `1h-undir v3`, `1h-undir nl poly`, `1h-undir nl chiral`) and `e3nn-Gate (lmax=2, 2L)` pass `SO(3)`, `O(3)` (chiral `det=-1` responds as expected), `T(3)`, same-species `S_N`, `sum F_i = 0`, `sum r_i x F_i = 0` to `1e-15`–`1e-17` and central-FD to `1e-10`. The earlier `SN = 8.9e-02 / 2.3e-01` discrepancy on `E3NNCompactMD17EnergyForce` is a benchmark-harness bug (`triu_indices` reads only `h[:, idx_j]` and adds the unflipped odd-parity `1o` message to both endpoints), **not** a property of `e3nn` itself.
+
 ---
 
 ## 7. When to Use Brauer Layers vs Irrep (`e3nn`) and Symplectic (`SympNet`) Methods
