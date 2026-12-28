@@ -183,7 +183,11 @@ def test_brauer_alg_sympgnn_equivariance_and_fast_grad_parity(mode: str) -> None
         rtol=1e-11,
     )
 
-    # 3. Hard float64 parity check: fast_energy, analytic RHS, torch.func.grad & autograd < 1e-11
+    # 3. Hard float64 parity check with NONZERO bias_weight (catches trained-state regressions!)
+    with torch.no_grad():
+        if getattr(model.alg.linear, "bias_weight", None) is not None:
+            model.alg.linear.bias_weight.normal_(0.0, 0.3)
+        model.alg.gate_mlp[2].bias.normal_(0.0, 0.2)
     torch.testing.assert_close(model.fast_energy(z), model.energy(z), atol=1e-12, rtol=1e-12)
     rhs_auto = model(z, create_graph=False)
     torch.testing.assert_close(

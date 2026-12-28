@@ -305,6 +305,9 @@ class BrauerAlgSympGNN(nn.Module):
         y_id = torch.einsum("oc,mcij->moij", w[..., 1], x)
         y_sw = torch.einsum("oc,mcji->moij", w[..., 2], x)
         lin_out = y_cc + y_id + y_sw
+        if getattr(self.alg.linear, "bias_weight", None) is not None:
+            bw = self.alg.linear.bias_weight.reshape(1, -1, 1, 1)
+            lin_out = lin_out + bw * om
 
         if self.use_quad:
             left = torch.einsum("oc,mcij->moij", self.alg.proj_left, x_omega)

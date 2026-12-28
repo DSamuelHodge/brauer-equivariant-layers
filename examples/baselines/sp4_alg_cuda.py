@@ -90,6 +90,7 @@ __global__ void __launch_bounds__(32) sp4_alg_site_v3(
     double* __restrict__ gx0_out,
     double* __restrict__ gx1_out,
     int B, int N, int W, double mix_scale,
+    double bw0, double bw1,
     const double* __restrict__ w_lin,
     const double* __restrict__ pl, const double* __restrict__ pr,
     const double* __restrict__ g1_w, const double* __restrict__ g1_b, int g_in, int g_h,
@@ -162,8 +163,8 @@ __global__ void __launch_bounds__(32) sp4_alg_site_v3(
 
         double tc0 = sum16(x0 * om_ij), tc1 = sum16(x1 * om_ij);
         double x0_t = trans16(x0, i, j), x1_t = trans16(x1, i, j);
-        double y0 = (w000*tc0 + w010*tc1)*om_ij + w001*x0 + w011*x1 + w002*x0_t + w012*x1_t;
-        double y1 = (w100*tc0 + w110*tc1)*om_ij + w101*x0 + w111*x1 + w102*x0_t + w112*x1_t;
+        double y0 = (w000*tc0 + w010*tc1 + bw0)*om_ij + w001*x0 + w011*x1 + w002*x0_t + w012*x1_t;
+        double y1 = (w100*tc0 + w110*tc1 + bw1)*om_ij + w101*x0 + w111*x1 + w102*x0_t + w112*x1_t;
 
         u0 = pl[0]*a0 + pl[1]*a1; v0 = pr[0]*x0 + pr[1]*x1;
         u1 = pl[2]*a0 + pl[3]*a1; v1 = pr[2]*x0 + pr[3]*x1;
@@ -370,7 +371,7 @@ __global__ void sp4_gather_omega_only_v3(
 
 static inline void launch_site_v3(
     const torch::Tensor& z, torch::Tensor& gx0, torch::Tensor& gx1,
-    int W, bool use_i4, double mix_scale,
+    int W, bool use_i4, double mix_scale, double bw0, double bw1,
     const torch::Tensor& w_lin, const torch::Tensor& pl, const torch::Tensor& pr,
     const torch::Tensor& g1_w, const torch::Tensor& g1_b, const torch::Tensor& g2_w, const torch::Tensor& g2_b,
     const torch::Tensor& s1_w, const torch::Tensor& s1_b, const torch::Tensor& s2_w, const torch::Tensor& s2_b, const torch::Tensor& s3_w,
@@ -381,14 +382,14 @@ static inline void launch_site_v3(
     int si = (int)s1_w.size(1), sh = (int)s1_w.size(0);
     if (use_i4) {
         sp4_alg_site_v3<true><<<tot, 32, 0, stream>>>(
-            z.data_ptr<double>(), gx0.data_ptr<double>(), gx1.data_ptr<double>(), B, N, W, mix_scale,
+            z.data_ptr<double>(), gx0.data_ptr<double>(), gx1.data_ptr<double>(), B, N, W, mix_scale, bw0, bw1,
             w_lin.data_ptr<double>(), pl.data_ptr<double>(), pr.data_ptr<double>(),
             g1_w.data_ptr<double>(), g1_b.data_ptr<double>(), gi, gh, g2_w.data_ptr<double>(), g2_b.data_ptr<double>(),
             s1_w.data_ptr<double>(), s1_b.data_ptr<double>(), si, sh, s2_w.data_ptr<double>(), s2_b.data_ptr<double>(), s3_w.data_ptr<double>()
         );
     } else {
         sp4_alg_site_v3<false><<<tot, 32, 0, stream>>>(
-            z.data_ptr<double>(), gx0.data_ptr<double>(), gx1.data_ptr<double>(), B, N, W, mix_scale,
+            z.data_ptr<double>(), gx0.data_ptr<double>(), gx1.data_ptr<double>(), B, N, W, mix_scale, bw0, bw1,
             w_lin.data_ptr<double>(), pl.data_ptr<double>(), pr.data_ptr<double>(),
             g1_w.data_ptr<double>(), g1_b.data_ptr<double>(), gi, gh, g2_w.data_ptr<double>(), g2_b.data_ptr<double>(),
             s1_w.data_ptr<double>(), s1_b.data_ptr<double>(), si, sh, s2_w.data_ptr<double>(), s2_b.data_ptr<double>(), s3_w.data_ptr<double>()
@@ -397,7 +398,7 @@ static inline void launch_site_v3(
 }
 
 torch::Tensor sp4_alg_rhs_cuda(
-    torch::Tensor z, int W, bool use_i4, double mix_scale,
+    torch::Tensor z, int W, bool use_i4, double mix_scale, double bw0, double bw1,
     torch::Tensor w_lin, torch::Tensor pl, torch::Tensor pr,
     torch::Tensor g1_w, torch::Tensor g1_b, torch::Tensor g2_w, torch::Tensor g2_b,
     torch::Tensor s1_w, torch::Tensor s1_b, torch::Tensor s2_w, torch::Tensor s2_b, torch::Tensor s3_w
@@ -407,7 +408,7 @@ torch::Tensor sp4_alg_rhs_cuda(
     auto dz = torch::empty_like(z);
     auto gx0 = torch::empty({B, N, 16}, z.options());
     auto gx1 = torch::empty({B, N, 16}, z.options());
-    launch_site_v3(z, gx0, gx1, W, use_i4, mix_scale, w_lin, pl, pr, g1_w, g1_b, g2_w, g2_b, s1_w, s1_b, s2_w, s2_b, s3_w, stream);
+    launch_site_v3(z, gx0, gx1, W, use_i4, mix_scale, bw0, bw1, w_lin, pl, pr, g1_w, g1_b, g2_w, g2_b, s1_w, s1_b, s2_w, s2_b, s3_w, stream);
     sp4_gather_omega_only_v3<<<(tot + 31) / 32, 32, 0, stream>>>(
         z.data_ptr<double>(), gx0.data_ptr<double>(), gx1.data_ptr<double>(), dz.data_ptr<double>(), B, N, W
     );
@@ -417,7 +418,7 @@ torch::Tensor sp4_alg_rhs_cuda(
 void sp4_alg_midpoint_inplace(
     torch::Tensor z, torch::Tensor z_next, torch::Tensor mid,
     torch::Tensor gx0, torch::Tensor gx1, double dt, int max_iters,
-    int W, bool use_i4, double mix_scale,
+    int W, bool use_i4, double mix_scale, double bw0, double bw1,
     torch::Tensor w_lin, torch::Tensor pl, torch::Tensor pr,
     torch::Tensor g1_w, torch::Tensor g1_b, torch::Tensor g2_w, torch::Tensor g2_b,
     torch::Tensor s1_w, torch::Tensor s1_b, torch::Tensor s2_w, torch::Tensor s2_b, torch::Tensor s3_w
@@ -425,12 +426,12 @@ void sp4_alg_midpoint_inplace(
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     int B = (int)z.size(0), N = (int)z.size(1), tot = B * N;
     int gblk = (tot + 31) / 32;
-    launch_site_v3(z, gx0, gx1, W, use_i4, mix_scale, w_lin, pl, pr, g1_w, g1_b, g2_w, g2_b, s1_w, s1_b, s2_w, s2_b, s3_w, stream);
+    launch_site_v3(z, gx0, gx1, W, use_i4, mix_scale, bw0, bw1, w_lin, pl, pr, g1_w, g1_b, g2_w, g2_b, s1_w, s1_b, s2_w, s2_b, s3_w, stream);
     sp4_gather_omega_update_v3<<<gblk, 32, 0, stream>>>(z.data_ptr<double>(), z.data_ptr<double>(), gx0.data_ptr<double>(), gx1.data_ptr<double>(), mid.data_ptr<double>(), nullptr, 0.5*dt, B, N, W);
-    launch_site_v3(mid, gx0, gx1, W, use_i4, mix_scale, w_lin, pl, pr, g1_w, g1_b, g2_w, g2_b, s1_w, s1_b, s2_w, s2_b, s3_w, stream);
+    launch_site_v3(mid, gx0, gx1, W, use_i4, mix_scale, bw0, bw1, w_lin, pl, pr, g1_w, g1_b, g2_w, g2_b, s1_w, s1_b, s2_w, s2_b, s3_w, stream);
     sp4_gather_omega_update_v3<<<gblk, 32, 0, stream>>>(mid.data_ptr<double>(), z.data_ptr<double>(), gx0.data_ptr<double>(), gx1.data_ptr<double>(), z_next.data_ptr<double>(), mid.data_ptr<double>(), dt, B, N, W);
     for (int it = 0; it < max_iters; ++it) {
-        launch_site_v3(mid, gx0, gx1, W, use_i4, mix_scale, w_lin, pl, pr, g1_w, g1_b, g2_w, g2_b, s1_w, s1_b, s2_w, s2_b, s3_w, stream);
+        launch_site_v3(mid, gx0, gx1, W, use_i4, mix_scale, bw0, bw1, w_lin, pl, pr, g1_w, g1_b, g2_w, g2_b, s1_w, s1_b, s2_w, s2_b, s3_w, stream);
         double* next_mid = (it + 1 < max_iters) ? mid.data_ptr<double>() : nullptr;
         sp4_gather_omega_update_v3<<<gblk, 32, 0, stream>>>(mid.data_ptr<double>(), z.data_ptr<double>(), gx0.data_ptr<double>(), gx1.data_ptr<double>(), z_next.data_ptr<double>(), next_mid, dt, B, N, W);
     }
@@ -439,7 +440,7 @@ void sp4_alg_midpoint_inplace(
 
 _CPP_SRC = r"""
 torch::Tensor sp4_alg_rhs_cuda(
-    torch::Tensor z, int W, bool use_i4, double mix_scale,
+    torch::Tensor z, int W, bool use_i4, double mix_scale, double bw0, double bw1,
     torch::Tensor w_lin, torch::Tensor pl, torch::Tensor pr,
     torch::Tensor g1_w, torch::Tensor g1_b, torch::Tensor g2_w, torch::Tensor g2_b,
     torch::Tensor s1_w, torch::Tensor s1_b, torch::Tensor s2_w, torch::Tensor s2_b, torch::Tensor s3_w
@@ -447,7 +448,7 @@ torch::Tensor sp4_alg_rhs_cuda(
 void sp4_alg_midpoint_inplace(
     torch::Tensor z, torch::Tensor z_next, torch::Tensor mid,
     torch::Tensor gx0, torch::Tensor gx1, double dt, int max_iters,
-    int W, bool use_i4, double mix_scale,
+    int W, bool use_i4, double mix_scale, double bw0, double bw1,
     torch::Tensor w_lin, torch::Tensor pl, torch::Tensor pr,
     torch::Tensor g1_w, torch::Tensor g1_b, torch::Tensor g2_w, torch::Tensor g2_b,
     torch::Tensor s1_w, torch::Tensor s1_b, torch::Tensor s2_w, torch::Tensor s2_b, torch::Tensor s3_w
@@ -469,7 +470,7 @@ def get_sp4_cuda_ext():
         from torch.utils.cpp_extension import load_inline
 
         _EXT = load_inline(
-            name="brauer_sp4_alg_fp64_v3_coop_ext",
+            name="brauer_sp4_alg_fp64_v3b_ext",
             cpp_sources=_CPP_SRC,
             cuda_sources=_CUDA_SRC,
             functions=["sp4_alg_rhs_cuda", "sp4_alg_midpoint_inplace"],
@@ -484,7 +485,7 @@ def get_sp4_cuda_ext():
 
 
 def make_sp4_cuda_rhs_and_step(model: nn.Module, z_template: torch.Tensor, dt: float, max_iters: int):
-    """Return ``(rhs_fn, midpoint_step_fn)`` backed by the fused v3 CUDA kernel, or ``None``.
+    """Return ``(rhs_fn, midpoint_step_fn)`` backed by the fused v3b CUDA kernel, or ``None``.
 
     Verifies strict ``1e-11`` parity against ``autograd.grad`` before returning.
     """
@@ -503,6 +504,9 @@ def make_sp4_cuda_rhs_and_step(model: nn.Module, z_template: torch.Tensor, dt: f
     W = int(model.window)
     use_i4 = bool(model.use_i4)
     mix_scale = float(alg.mix_scale)
+    bw = getattr(alg.linear, "bias_weight", None)
+    bw0 = float(bw[0, 0].item()) if bw is not None else 0.0
+    bw1 = float(bw[1, 0].item()) if bw is not None else 0.0
     w_lin = alg.linear.weight.detach().contiguous()
     pl = alg.proj_left.detach().contiguous()
     pr = alg.proj_right.detach().contiguous()
@@ -514,7 +518,7 @@ def make_sp4_cuda_rhs_and_step(model: nn.Module, z_template: torch.Tensor, dt: f
 
     def _rhs(z: torch.Tensor) -> torch.Tensor:
         return ext.sp4_alg_rhs_cuda(
-            z.contiguous(), W, use_i4, mix_scale,
+            z.contiguous(), W, use_i4, mix_scale, bw0, bw1,
             w_lin, pl, pr, g1_w, g1_b, g2_w, g2_b, s1_w, s1_b, s2_w, s2_b, s3_w,
         )
 
@@ -534,7 +538,7 @@ def make_sp4_cuda_rhs_and_step(model: nn.Module, z_template: torch.Tensor, dt: f
         z_next = torch.empty_like(z)
         ext.sp4_alg_midpoint_inplace(
             z.contiguous(), z_next, mid_buf, gx0_buf, gx1_buf,
-            dt, max_iters, W, use_i4, mix_scale,
+            dt, max_iters, W, use_i4, mix_scale, bw0, bw1,
             w_lin, pl, pr, g1_w, g1_b, g2_w, g2_b, s1_w, s1_b, s2_w, s2_b, s3_w,
         )
         return z_next

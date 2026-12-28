@@ -66,6 +66,9 @@ def make_sp4_alg_analytic_rhs(model: nn.Module):
     mix_scale: float = p["mix_scale"]  # type: ignore[assignment]
     om: torch.Tensor = p["omega"]      # type: ignore[assignment]
     w_lin: torch.Tensor = p["w_lin"]   # type: ignore[assignment]
+    bw = getattr(model.alg.linear, "bias_weight", None)
+    bw0 = float(bw[0, 0].item()) if bw is not None else 0.0
+    bw1 = float(bw[1, 0].item()) if bw is not None else 0.0
     pl: torch.Tensor = p["proj_l"]     # type: ignore[assignment]
     pr: torch.Tensor = p["proj_r"]     # type: ignore[assignment]
     g1_wt: torch.Tensor = p["g1_w"].T.contiguous()  # type: ignore[union-attr]
@@ -123,8 +126,8 @@ def make_sp4_alg_analytic_rhs(model: nn.Module):
         tc1 = (x1 * om).sum(dim=(-2, -1)).unsqueeze(-1).unsqueeze(-1)
         x0_t = x0.transpose(-2, -1)
         x1_t = x1.transpose(-2, -1)
-        l0 = (w_lin[0, 0, 0] * tc0 + w_lin[0, 1, 0] * tc1) * om + w_lin[0, 0, 1] * x0 + w_lin[0, 1, 1] * x1 + w_lin[0, 0, 2] * x0_t + w_lin[0, 1, 2] * x1_t
-        l1 = (w_lin[1, 0, 0] * tc0 + w_lin[1, 1, 0] * tc1) * om + w_lin[1, 0, 1] * x0 + w_lin[1, 1, 1] * x1 + w_lin[1, 0, 2] * x0_t + w_lin[1, 1, 2] * x1_t
+        l0 = (w_lin[0, 0, 0] * tc0 + w_lin[0, 1, 0] * tc1 + bw0) * om + w_lin[0, 0, 1] * x0 + w_lin[0, 1, 1] * x1 + w_lin[0, 0, 2] * x0_t + w_lin[0, 1, 2] * x1_t
+        l1 = (w_lin[1, 0, 0] * tc0 + w_lin[1, 1, 0] * tc1 + bw1) * om + w_lin[1, 0, 1] * x0 + w_lin[1, 1, 1] * x1 + w_lin[1, 0, 2] * x0_t + w_lin[1, 1, 2] * x1_t
 
         u0 = pl[0, 0] * a0 + pl[0, 1] * a1
         v0 = pr[0, 0] * x0 + pr[0, 1] * x1
