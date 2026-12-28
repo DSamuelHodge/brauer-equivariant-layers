@@ -6,10 +6,12 @@ import torch
 from brauer_equivariant import (
     EquivariantLinear,
     EquivariantMLP,
+    OrthogonalAlgebraicLayer,
     OrthogonalLinear,
     PartitionDiagram,
     SpecialOrthogonalLinear,
     SymmetricLinear,
+    SymplecticAlgebraicLayer,
     SymplecticChannelMixingActivation,
     SymplecticInvariantActivation,
     SymplecticLinear,
@@ -261,3 +263,69 @@ def test_symplectic_ray_invariance_counterexample_and_c1_rigidity() -> None:
     r2 = (y2 * v2).sum() / (v2 * v2).sum()
     torch.testing.assert_close(y1, r1 * v1, atol=1e-12, rtol=1e-12)
     torch.testing.assert_close(r1, r2, atol=1e-12, rtol=1e-12)
+
+
+def test_skew_pack_and_low_rank_channel_mixing() -> None:
+    torch.manual_seed(77)
+    # Odd k=1 with C=6: skew_pack uses 6*5/2 = 15 features vs 36 full
+    m_skew = SymplecticChannelMixingActivation(k=1, in_channels=6, n=4, skew_pack=True, rank=2).double()
+    m_full = SymplecticChannelMixingActivation(k=1, in_channels=6, n=4, skew_pack=False, rank=2).double()
+    p_skew = sum(p.numel() for p in m_skew.parameters())
+    p_full = sum(p.numel() for p in m_full.parameters())
+    assert p_skew < p_full
+
+    gen = torch.Generator().manual_seed(88)
+    x = torch.randn(3, 6, 4, generator=gen, dtype=torch.float64)
+    g = sample_group_element("Sp", 4, generator=gen, dtype=torch.float64)
+    torch.testing.assert_close(
+        m_skew(apply_group_action(g, x, 1)),
+        apply_group_action(g, m_skew(x), 1),
+        atol=1e-10,
+        rtol=1e-10,
+    )
+
+
+@pytest.mark.parametrize("n,c_in,c_out", [(2, 1, 1), (4, 1, 1), (4, 2, 3), (4, 3, 3)])
+def test_symplectic_algebraic_layer_equivariance_and_k2_counterexample(
+    n: int, c_in: int, c_out: int
+) -> None:
+    torch.manual_seed(19)
+    layer = SymplecticAlgebraicLayer(n=n, in_channels=c_in, out_channels=c_out, max_trace_order=3).double()
+    gen = torch.Generator().manual_seed(29)
+    x = torch.randn(3, c_in, n, n, generator=gen, dtype=torch.float64)
+    g = sample_group_element("Sp", n, generator=gen, dtype=torch.float64)
+
+    lhs = layer(apply_group_action(g, x, 2))
+    rhs = apply_group_action(g, layer(x), 2)
+    torch.testing.assert_close(lhs, rhs, atol=1e-10, rtol=1e-10)
+
+    # Not O(n)-equivariant (use det=-1 so n=2 doesn't accidentally sample SO(2) ⊂ Sp(2)!)
+    g_o = sample_group_element("O", n, generator=gen, dtype=torch.float64, with_det=-1)
+    diff_o = (layer(apply_group_action(g_o, x, 2)) - apply_group_action(g_o, layer(x), 2)).abs().max()
+    assert diff_o > 1e-3
+
+    # Prop. 3c counterexample for k=2, C=1: X @ Omega @ X lies strictly outside span(X)
+    if n == 4 and c_in == 1 and c_out == 1:
+        omega = symplectic_form(4, dtype=torch.float64)
+        xm = x[0, 0]
+        xox = xm @ omega @ xm
+        proj = ((xox * xm).sum() / (xm * xm).sum()) * xm
+        assert (xox - proj).norm() > 1e-2
+        # Verify exact gradcheck on small instance
+        x_gc = torch.randn(2, 1, 2, 2, dtype=torch.float64, requires_grad=True)
+        l_gc = SymplecticAlgebraicLayer(n=2, in_channels=1, out_channels=1, max_trace_order=2).double()
+        assert torch.autograd.gradcheck(l_gc, (x_gc,), eps=1e-6, atol=1e-4)
+
+
+def test_orthogonal_algebraic_layer_equivariance() -> None:
+    torch.manual_seed(51)
+    layer = OrthogonalAlgebraicLayer(n=3, in_channels=2, out_channels=3, max_trace_order=3).double()
+    gen = torch.Generator().manual_seed(52)
+    x = torch.randn(3, 2, 3, 3, generator=gen, dtype=torch.float64)
+    g = sample_group_element("O", 3, generator=gen, dtype=torch.float64)
+    torch.testing.assert_close(
+        layer(apply_group_action(g, x, 2)),
+        apply_group_action(g, layer(x), 2),
+        atol=1e-10,
+        rtol=1e-10,
+    )
