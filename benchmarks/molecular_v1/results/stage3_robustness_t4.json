@@ -1,0 +1,100 @@
+{
+  "source": "User-supplied Tesla T4 stdout (Stage 3 Validation, Suites 3 & 4)",
+  "environment": {
+    "device": "cuda",
+    "gpu": "Tesla T4",
+    "pytorch": "2.14.1+cu130",
+    "has_e3nn": true
+  },
+  "suite_3_neighbor_list": {
+    "densities_by_rcut_angstrom": {
+      "ethanol": {
+        "n_atoms": 9,
+        "2.5": 0.684,
+        "3.0": 0.859,
+        "3.5": 0.969,
+        "4.0": 0.993,
+        "5.0": 1.0,
+        "6.0": 1.0
+      },
+      "uracil": {
+        "n_atoms": 12,
+        "2.5": 0.475,
+        "3.0": 0.589,
+        "3.5": 0.708,
+        "4.0": 0.841,
+        "5.0": 0.977,
+        "6.0": 1.0
+      },
+      "salicylic": {
+        "n_atoms": 16,
+        "2.5": 0.359,
+        "3.0": 0.464,
+        "3.5": 0.554,
+        "4.0": 0.684,
+        "5.0": 0.868,
+        "6.0": 0.969
+      },
+      "aspirin": {
+        "n_atoms": 21,
+        "2.5": 0.259,
+        "3.0": 0.342,
+        "3.5": 0.426,
+        "4.0": 0.52,
+        "5.0": 0.716,
+        "6.0": 0.857
+      }
+    },
+    "empty_graph_max_err_vs_all_pairs": 0.0,
+    "partial_iso_max_err": 2.78e-17,
+    "isolated_atom_abs_f": 0.0,
+    "continuity": {
+      "cosine": [
+        { "delta": 1e-3, "dE": 2.53e-8, "dF": 5.06e-5, "ddF": 5.06e-2 },
+        { "delta": 1e-4, "dE": 2.53e-10, "dF": 5.06e-6, "ddF": 5.06e-2 },
+        { "delta": 1e-5, "dE": 2.53e-12, "dF": 5.06e-7, "ddF": 5.06e-2 },
+        { "delta": 1e-6, "dE": 2.53e-14, "dF": 5.06e-8, "ddF": 5.06e-2 }
+      ],
+      "polynomial": [
+        { "delta": 1e-3, "dE": 5.12e-11, "dF": 1.54e-7, "ddF": 3.07e-4 },
+        { "delta": 1e-4, "dE": 5.12e-14, "dF": 1.54e-9, "ddF": 3.08e-5 },
+        { "delta": 1e-5, "dE": 4.86e-17, "dF": 1.54e-11, "ddF": 3.08e-6 },
+        { "delta": 1e-6, "dE": 4.86e-17, "dF": 1.54e-13, "ddF": 3.08e-7 }
+      ]
+    }
+  },
+  "suite_4_cuda_graph": {
+    "batch_sizes": [
+      { "batch_size": 16, "loss_err": 0.0, "param_err": 7.45e-9, "captures": 1 },
+      { "batch_size": 32, "loss_err": 0.0, "param_err": 0.0, "captures": 1 },
+      { "batch_size": 64, "loss_err": 0.0, "param_err": 0.0, "captures": 1 },
+      { "batch_size": 128, "loss_err": 0.0, "param_err": 0.0, "captures": 1 }
+    ],
+    "partial_batch_epoch": {
+      "n_train": 1000,
+      "batch_size": 64,
+      "full_batches": 15,
+      "partial_batch_size": 40,
+      "param_err": 0.0,
+      "captures": 1,
+      "replays": 15,
+      "eager": 1
+    },
+    "recapture": {
+      "sequence": [32, 32, 64, 64, 16, 16],
+      "captures": 3,
+      "replays": 6,
+      "ok": true
+    },
+    "checkpoint_restart": {
+      "molecule": "aspirin",
+      "n_atoms": 21,
+      "batch_size": 16,
+      "steps_before_after": [6, 6],
+      "max_param_err": 0.0
+    },
+    "warnings_observed": [
+      "torch/autograd/graph.py:1072 UserWarning: The AccumulateGrad node's stream does not match the stream of the node that produced the incoming gradient (emitted during cross-stream warmup/recapture; numerical parity remained 0.00e+00 / 7.45e-09)."
+    ]
+  }
+}

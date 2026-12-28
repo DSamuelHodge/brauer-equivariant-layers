@@ -70,6 +70,17 @@ def test_trainer_partial_batch_and_checkpoint_restart_parity() -> None:
     grad_ptrs_after = [p.grad.data_ptr() for p in m_res.parameters() if p.grad is not None]
     assert grad_ptrs_before == grad_ptrs_after
 
+    # On CUDA, verify persistent capture stream eliminates AccumulateGrad stream-mismatch warnings
+    if device.type == "cuda":
+        import warnings
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            tr_res.step(R[:8], Et[:8], Ft[:8], is_partial=True)
+            tr_res.step(R[:16], Et[:16], Ft[:16], is_partial=False)
+        mismatch = [w for w in caught if "AccumulateGrad node's stream" in str(w.message)]
+        assert not mismatch, f"Unexpected AccumulateGrad stream mismatch warnings: {mismatch}"
+
 
 def test_neighbor_list_partial_isolation_matches_all_pairs() -> None:
     torch.manual_seed(7)

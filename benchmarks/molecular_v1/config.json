@@ -1,0 +1,157 @@
+{
+  "benchmark_name": "Brauer Molecular Benchmark v1",
+  "benchmark_id": "brauer-molecular-v1",
+  "schema_version": "1.0.0",
+  "baseline_commit": "04aa19d",
+  "recommended_default": {
+    "model_key": "brauer_alg_1h_undir_poly_asinh",
+    "model_class": "BrauerAlgMD17EnergyForce",
+    "readout": "undirected_edge",
+    "cutoff_type": "polynomial",
+    "edge_asinh": true,
+    "rationale": "Recommended default for smooth C^2 boundaries and low-variance, low-gradient-norm training. Task-specific tuning of cutoff_type and edge_asinh remains appropriate."
+  },
+  "datasets": {
+    "ethanol": {
+      "n_atoms": 9,
+      "source": "MD17 DFT (quantum-machine.org)",
+      "urls": [
+        "http://www.quantum-machine.org/gdml/data/npz/md17_ethanol.npz",
+        "http://www.quantum-machine.org/gdml/data/npz/ethanol_dft.npz"
+      ]
+    },
+    "uracil": {
+      "n_atoms": 12,
+      "source": "MD17 DFT (quantum-machine.org)",
+      "urls": [
+        "http://www.quantum-machine.org/gdml/data/npz/md17_uracil.npz",
+        "http://www.quantum-machine.org/gdml/data/npz/uracil_dft.npz"
+      ]
+    },
+    "salicylic": {
+      "n_atoms": 16,
+      "source": "MD17 DFT (quantum-machine.org)",
+      "urls": [
+        "http://www.quantum-machine.org/gdml/data/npz/md17_salicylic.npz",
+        "http://www.quantum-machine.org/gdml/data/npz/salicylic_dft.npz"
+      ]
+    },
+    "aspirin": {
+      "n_atoms": 21,
+      "source": "MD17 DFT (quantum-machine.org)",
+      "urls": [
+        "http://www.quantum-machine.org/gdml/data/npz/md17_aspirin.npz",
+        "http://www.quantum-machine.org/gdml/data/npz/aspirin_dft.npz"
+      ]
+    }
+  },
+  "split": {
+    "n_train": 1000,
+    "n_test": 200,
+    "split_seed": 2026,
+    "method": "numpy.random.default_rng(split_seed).choice(len(R), size=n_train + n_test, replace=False)",
+    "train_slice": "[0:1000]",
+    "test_slice": "[1000:1200]"
+  },
+  "preprocessing": {
+    "dtype": "float32",
+    "positions": "R = R - R.mean(axis=1, keepdims=True)",
+    "energy_normalization": "E_norm = (E - e_mean_train) / (e_std_train + 1e-8)",
+    "force_normalization": "F_norm = F / (e_std_train + 1e-8)",
+    "metric_units": "kcal/mol (E-MAE), kcal/(mol*Angstrom) (F-MAE, gOOD F-MAE, EquivRMSE)"
+  },
+  "training": {
+    "epochs": 60,
+    "batch_size": 64,
+    "batches_per_epoch": {
+      "full_batches": 15,
+      "full_batch_size": 64,
+      "partial_batch_size": 40,
+      "partial_batch_policy": "eager_fallback_exact"
+    },
+    "optimizer": "torch.optim.Adam",
+    "scheduler": "torch.optim.lr_scheduler.CosineAnnealingLR(T_max=60)",
+    "loss": "MSE(E, E_true) + force_weight * MSE(F, F_true)",
+    "force_weight": 10.0,
+    "grad_clip_max_norm": 10.0,
+    "seeds": [0, 1, 2],
+    "rotation_eval_generator_seed": 77,
+    "tail_grad_norm_window_epochs": 10,
+    "cuda_graph": {
+      "enabled_on_cuda": true,
+      "warmup_iters": 3,
+      "zero_grad_constraint": "opt.zero_grad(set_to_none=False) after capture to preserve baked .grad buffer addresses",
+      "regression_test": "tests/test_stage3_validation.py::test_trainer_partial_batch_and_checkpoint_restart_parity"
+    }
+  },
+  "models": {
+    "brauer_alg_1h_undir_poly_asinh": {
+      "display_name": "BrauerAlg 1h-undir (poly C2, asinh)",
+      "class": "BrauerAlgMD17EnergyForce",
+      "expected_params": 10240,
+      "lr": 0.01,
+      "kwargs": {
+        "c_s": 16,
+        "c_v": 6,
+        "c_m": 4,
+        "n_rbf": 12,
+        "rcut": 5.0,
+        "cutoff_type": "polynomial",
+        "max_trace_order": 3,
+        "n_hops": 1,
+        "readout": "undirected_edge",
+        "chiral": false,
+        "hidden": 32,
+        "dropout": 0.0,
+        "impl": "fast",
+        "neighbor_list": false,
+        "edge_asinh": true
+      }
+    },
+    "e3nn_gate_lmax2_2l": {
+      "display_name": "e3nn-Gate (lmax=2, 2L)",
+      "class": "E3NNGatedMD17EnergyForce",
+      "expected_params": 32201,
+      "lr": 0.008,
+      "optional_dependency": "e3nn",
+      "kwargs": {
+        "hidden_s": 12,
+        "hidden_g": 4,
+        "n_rbf": 12,
+        "rcut": 5.0
+      }
+    }
+  },
+  "ablation_grid": {
+    "model_class": "BrauerAlgMD17EnergyForce",
+    "cutoff_types": ["cosine", "polynomial"],
+    "edge_asinh_values": [true, false],
+    "molecules": ["ethanol", "uracil", "salicylic"]
+  },
+  "invariant_tolerances_float64": {
+    "ref_parity_energy_atol": 1e-12,
+    "ref_parity_force_atol": 1e-12,
+    "ref_parity_param_grad_atol": 1e-11,
+    "so3_o3_energy_atol": 1e-12,
+    "so3_o3_force_atol": 1e-12,
+    "translation_energy_atol": 1e-12,
+    "translation_force_atol": 1e-12,
+    "permutation_energy_atol": 1e-12,
+    "permutation_force_atol": 1e-12,
+    "total_force_conservation_atol": 1e-12,
+    "total_torque_conservation_atol": 1e-12,
+    "central_fd_force_atol": 1e-7,
+    "central_fd_eps": 1e-6,
+    "chiral_reflection_min_energy_diff": 1e-6
+  },
+  "timing_methodology": {
+    "warmup_before_clock": "CUDA Graph capture (3 warmup iterations) runs strictly before perf_counter() timing; clock wraps all 60 epochs + CosineAnnealingLR.",
+    "synchronization": "torch.cuda.synchronize(device) before/after timed region.",
+    "reported_statistic": "mean +/- sample stdev across seeds=(0, 1, 2)"
+  },
+  "memory_methodology": {
+    "single_step_saved_mb": "Allocated tensor bytes captured by torch.autograd.graph.saved_tensors_hooks during a single eager forward+force-grad pass (excludes allocator caching and CUDA Graph pool).",
+    "single_step_alloc_mb": "torch.cuda.max_memory_allocated() around one clean eager forward+force-grad+backward step measured BEFORE CUDA Graph capture (excludes graph pool and Adam state).",
+    "graph_pool_note": "During CUDAGraph training, total VRAM includes the captured graph pool plus Adam optimizer moments and must never be conflated with single-step activation memory."
+  }
+}
