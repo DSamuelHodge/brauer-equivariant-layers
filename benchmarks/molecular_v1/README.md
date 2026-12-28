@@ -12,6 +12,8 @@ Frozen, reproducibility-focused release for the four-molecule, three-seed MD17 e
 | [`render_tables.py`](render_tables.py) | Deterministic Markdown table generator reading directly from `results/` JSON files |
 | [`results/invariants_and_parity_cpu.json`](results/invariants_and_parity_cpu.json) | Verified CPU `float64` invariant & gradient-parity audit produced directly by `run_benchmark.py --invariants-only` |
 | [`results/stage3_robustness_t4.json`](results/stage3_robustness_t4.json) | Verified Tesla T4 (`PyTorch 2.14.1+cu130`) neighbor-list & CUDA Graph robustness output (Suites 3 & 4) |
+| [`results/summary.json`](results/summary.json) | Complete frozen Tesla T4 4-molecule × 2-model × 3-seed (`24/24`) benchmark JSON (`commit fc0980b`, `config_sha256: 5555b8416735...`, `e3nn 0.6.0`) |
+| [`results/TABLES.md`](results/TABLES.md) | Verbatim rendered Markdown tables from the Tesla T4 run (5-variant `float64` invariants incl. `e3nn-Gate`, headline table, and all 24 per-seed rows) |
 
 ## Reproduce from a Clean Checkout
 
@@ -36,6 +38,6 @@ python benchmarks/molecular_v1/render_tables.py --results-dir benchmarks/molecul
 
 ## Artifact Status
 
-- **Verified & committed here:** Frozen `config.json`, `METHODOLOGY.md`, reproducible scripts (`run_benchmark.py`, `render_tables.py`), CPU `float64` invariant & gradient-parity JSON (`results/invariants_and_parity_cpu.json`), and Tesla T4 Suite 3/4 robustness output (`results/stage3_robustness_t4.json`).
-- **Reference aggregate T4 results:** Reported in [`TECHNICAL_NOTE.md` §6.12](../../TECHNICAL_NOTE.md) (Tesla T4, PyTorch `2.14.1+cu130`, `e3nn 0.6.0`).
-- **Per-seed T4 prediction archives (`results/predictions/*.npz`) and per-seed metric JSONs (`results/metrics/*.json`):** Generated directly by running step 2 above on a CUDA host (intentionally **not** fabricated or backfilled from aggregate tables).
+- **Verified & committed here:** Frozen `config.json`, `METHODOLOGY.md`, reproducible scripts (`run_benchmark.py`, `render_tables.py`), CPU `float64` invariant & gradient-parity JSON (`results/invariants_and_parity_cpu.json`), Tesla T4 Suite 3/4 robustness output (`results/stage3_robustness_t4.json`), and the full frozen Tesla T4 4-molecule × 3-seed (`24/24`) run (`results/summary.json`, `results/TABLES.md`).
+- **Reference aggregate T4 results:** Reported in [`TECHNICAL_NOTE.md` §6.12–§6.13](../../TECHNICAL_NOTE.md) (Tesla T4, PyTorch `2.14.1+cu130`, `e3nn 0.6.0`).
+- **Note on binary prediction archives:** `summary.json` records the relative filenames of all 24 compressed test-set prediction archives (`results/predictions/*.npz`) written during the T4 run; those binary `.npz` files are omitted from git and can be regenerated locally with step 2 above. *(Also note `git.dirty: true` in `summary.json` reflects generated outputs/cache in the checkout during execution.)*
