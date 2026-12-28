@@ -46,6 +46,7 @@ from baselines.hybrids import (
     BrauerSympGNN,
     implicit_midpoint_step,
 )
+from baselines.sp4_alg_cuda import make_sp4_cuda_rhs_and_step
 from baselines.sp4_alg_fast import (
     make_brauer_pair_fast_rhs,
     make_sp4_alg_analytic_rhs,
@@ -343,9 +344,12 @@ def _try_compile_rhs(rhs_fn, z_template: torch.Tensor):
             out = compiled(z_template)
             out = compiled(z_template)  # ensure warmed & stable
         if not torch.allclose(out, ref, atol=1e-11, rtol=1e-11):
+            err = (out - ref).abs().max().item()
+            print(f"    [inductor] parity fail max_err={err:.3e}", flush=True)
             return None
         return compiled
-    except Exception:
+    except Exception as exc:
+        print(f"    [inductor] compile failed: {type(exc).__name__}: {exc}", flush=True)
         return None
 
 
@@ -1000,28 +1004,47 @@ def run_crown_benchmark(
                         omega_full64,
                     )
 
-            # Long float64 rollout: auto-select fastest verified Inductor(Triton)+CUDA-Graph
-            # over the zero-autograd analytic RHS (falls back cleanly to CUDA-Graph / eager).
+            # Long float64 rollout:
+            #   1. For BrauerAlg (full/trace_r2) on CUDA: try register-resident fused
+            #      FP64 CUDA C++ kernel (2 kernels/RHS, zero HBM 4x4 round-trips) + CUDA Graph!
+            #   2. Otherwise: try Inductor(Triton)+CUDA-Graph, then CUDA-Graph, then eager.
             roll_step_fn = step_fn
             pre_cg = None
             if device.type == "cuda" and steps >= 500:
                 if is_ham and kind == "ode_mid":
-                    # fast_rhs is ALREADY exact zero-autograd analytic for BrauerAlg (full/trace_r2)
-                    # and BrauerPair! For WindowSympGNN/PlainHNN, fall back to pure torch.func.grad.
-                    is_analytic = (
+                    cuda_pair = None
+                    if (
                         isinstance(model64, BrauerAlgSympGNN)
                         and model64.node_dim == 4
                         and model64.hidden_channels == 2
                         and model64.mode in ("full", "trace_r2")
-                    ) or (isinstance(model64, BrauerSympGNN) and model64.node_dim == 4)
-                    cand_rhs = fast_rhs if is_analytic else make_fast_ham_rhs(model64, omega64, backend="func")
-                    cand_step = lambda s, f=cand_rhs: implicit_midpoint_step(f, s, dt, max_iters=mid_iters, tol=0.0)
-                    roll_step_fn, pre_cg = _select_fastest_cuda_step(
-                        cand_step, cand_rhs, z0_roll64, dt, mid_iters, 50,
-                        is_mid=True, label=f"{name} s{sd}" if sd_idx == 0 else "",
-                    )
-                    if pre_cg is None:
-                        roll_step_fn = step_fn
+                    ):
+                        cuda_pair = make_sp4_cuda_rhs_and_step(model64, z0_roll64, dt, mid_iters)
+
+                    if cuda_pair is not None:
+                        _, cuda_step = cuda_pair
+                        cuda_cg = _try_capture_chunk_graph(cuda_step, z0_roll64, 50)
+                        if cuda_cg is not None:
+                            roll_step_fn, pre_cg = cuda_step, cuda_cg
+                            _sync(device)
+                            t0 = time.perf_counter()
+                            _ = cuda_cg(z0_roll64)
+                            _sync(device)
+                            ms_c = (time.perf_counter() - t0) * 1000.0 / 50.0
+                            print(f"    [accel {name} s{sd}] fused-cuda-ext+cuda-graph(50): {ms_c:.3f} ms/step", flush=True)
+                        else:
+                            roll_step_fn = cuda_step
+                            print(f"    [accel {name} s{sd}] fused-cuda-ext (eager loop)", flush=True)
+                    else:
+                        is_analytic = (isinstance(model64, BrauerSympGNN) and model64.node_dim == 4)
+                        cand_rhs = fast_rhs if is_analytic else make_fast_ham_rhs(model64, omega64, backend="func")
+                        cand_step = lambda s, f=cand_rhs: implicit_midpoint_step(f, s, dt, max_iters=mid_iters, tol=0.0)
+                        roll_step_fn, pre_cg = _select_fastest_cuda_step(
+                            cand_step, cand_rhs, z0_roll64, dt, mid_iters, 50,
+                            is_mid=True, label=f"{name} s{sd}" if sd_idx == 0 else "",
+                        )
+                        if pre_cg is None:
+                            roll_step_fn = step_fn
                 else:
                     roll_step_fn, pre_cg = _select_fastest_cuda_step(
                         step_fn, None, z0_roll64, dt, mid_iters, 50,
