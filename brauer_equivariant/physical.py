@@ -859,3 +859,264 @@ class BrauerPeriodicCrystalPotential(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         return energy_force_stress(self.energy, R, cell, create_graph=create_graph)
 
+
+class BrauerRigidBodyPotential(nn.Module):
+    """Exact ``SE(3)`` (chiral ``SO(3)``) multi-rigid-body potential on ``(R^3 x SO(3))^N``.
+
+    Composes the shared ``BrauerCartesianInteraction`` and ``BrauerInvariantReadout``
+    by feeding native geometric tensor objects directly (zero ad-hoc rotation encodings):
+      - Body-frame axes (columns of ``R_i in SO(3)``) as rank-1 polar vectors ``v_i``.
+      - World-frame full SPD inertia tensors ``I_i^w = R_i I_i^b R_i^T`` as rank-2 tensors ``X_i``.
+      - Optional uniform gravity vector ``g`` as a rank-1 polar channel.
+
+    Note on surviving spatial subgroup under fixed uniform gravity ``g``:
+      The learned potential depends only on relative body displacements ``p_j - p_i``,
+      orientations ``R_i``, inertia tensors ``I_i^w``, and ``g``. Therefore ``(F, tau)``
+      are equivariant under ``SO(2)_{g_hat} |x R^3`` (all 3D translations plus rotations
+      about ``g_hat``) — NOT merely ``SO(2)`` — and under joint ``SE(3)`` when
+      ``(p, R_body, g)`` transform simultaneously.
+    """
+
+    def __init__(
+        self,
+        body_types: torch.Tensor | None = None,
+        *,
+        num_species: int = 8,
+        c_s: int = 12,
+        c_v: int = 4,
+        c_m: int = 3,
+        n_rbf: int = 10,
+        rcut: float = 8.0,
+        cutoff_type: str = "polynomial",
+        max_trace_order: int = 3,
+        n_hops: int = 1,
+        readout: str = "undirected_edge",
+        chiral: bool = True,
+        hidden: int = 32,
+        dropout: float = 0.0,
+        edge_asinh: bool = True,
+        with_gravity: bool = False,
+    ) -> None:
+        super().__init__()
+        if c_v < 3 + (1 if with_gravity else 0):
+            raise ValueError(f"c_v must be >= {3 + (1 if with_gravity else 0)} to hold 3 body axes (+ optional gravity).")
+        if c_m < 1:
+            raise ValueError("c_m must be >= 1 to hold world-frame inertia tensor I_i^w.")
+        self.rcut = float(rcut)
+        self.cutoff_type = cutoff_type
+        self.chiral = bool(chiral)
+        self.with_gravity = bool(with_gravity)
+        self.c_v = int(c_v)
+        self.c_m = int(c_m)
+        if body_types is None:
+            body_types = torch.zeros(1, dtype=torch.long)
+        self.register_buffer("body_types", body_types.long(), persistent=False)
+
+        self.interaction = BrauerCartesianInteraction(
+            num_species=num_species,
+            c_s=c_s,
+            c_v=c_v,
+            c_m=c_m,
+            c_w=0,
+            n_rbf=n_rbf,
+            rcut=rcut,
+            max_trace_order=max_trace_order,
+            n_hops=n_hops,
+            hidden=hidden,
+        )
+        self.readout = BrauerInvariantReadout(
+            node_inv_dim=self.interaction.node_inv_dim,
+            c_s=c_s,
+            c_v=c_v,
+            c_m=c_m,
+            c_w=0,
+            n_rbf=n_rbf,
+            readout=readout,
+            chiral=chiral,
+            edge_asinh=edge_asinh,
+            hidden=hidden,
+            dropout=dropout,
+        )
+
+    def energy(
+        self,
+        p: torch.Tensor,
+        R_body: torch.Tensor,
+        I_body: torch.Tensor,
+        *,
+        gravity: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        b_size, n_bodies, _ = p.shape
+        dtype, device = p.dtype, p.device
+        bt = self.body_types
+        if bt.shape[0] != n_bodies:
+            bt = torch.zeros(n_bodies, dtype=torch.long, device=device)
+
+        # Native body-frame axes (columns of R_body) as rank-1 polar features
+        init_v = torch.zeros((b_size, n_bodies, self.c_v, 3), dtype=dtype, device=device)
+        init_v[:, :, :3, :] = R_body.transpose(-1, -2)
+        if self.with_gravity:
+            if gravity is None:
+                raise ValueError("gravity tensor must be provided when with_gravity=True.")
+            init_v[:, :, 3, :] = gravity.unsqueeze(1).expand(b_size, n_bodies, 3)
+
+        # World-frame full SPD inertia tensor I^w = R I^b R^T as native rank-2 tensor
+        I_world = torch.matmul(torch.matmul(R_body, I_body), R_body.transpose(-1, -2))
+        init_x = torch.zeros((b_size, n_bodies, self.c_m, 3, 3), dtype=dtype, device=device)
+        init_x[:, :, 0, :, :] = I_world
+
+        # All-pairs directed graph (excluding self) within cutoff rcut
+        diff = p.unsqueeze(1) - p.unsqueeze(2)  # (B, N, N, 3): diff[:, i, j] = p_j - p_i
+        with torch.no_grad():
+            eye = torch.eye(n_bodies, dtype=torch.bool, device=device).unsqueeze(0)
+            dist = torch.linalg.norm(diff.detach(), dim=-1)
+            active = (dist < self.rcut) & (~eye)
+            b_idx, src, dst = active.nonzero(as_tuple=True)
+
+        if int(b_idx.numel()) == 0:
+            r_empty = torch.empty((0, 1), dtype=dtype, device=device)
+            u_empty = torch.empty((0, 3), dtype=dtype, device=device)
+            env_empty = torch.empty((0, 1), dtype=dtype, device=device)
+            s, v, x, xv, w, n_inv, rbf_e, u6_e = self.interaction(
+                bt, b_idx, src, dst, r_empty, u_empty, env_empty,
+                batch_size=b_size, n_nodes=n_bodies, init_v=init_v, init_x=init_x,
+            )
+            e = self.readout(s, v, x, xv, w, n_inv, b_idx, src, dst, u_empty, u6_e, env_empty, rbf_e)
+            return e + (p * 0.0).sum() + (R_body * 0.0).sum()
+
+        rij = p[b_idx, dst] - p[b_idx, src]
+        r_len = torch.sqrt((rij * rij).sum(dim=-1, keepdim=True) + 1e-18)
+        u = rij / r_len
+        env = apply_cutoff(r_len, self.rcut, self.cutoff_type)
+        s, v, x, xv, w, n_inv, rbf_e, u6_e = self.interaction(
+            bt, b_idx, src, dst, r_len, u, env,
+            batch_size=b_size, n_nodes=n_bodies, init_v=init_v, init_x=init_x,
+        )
+        return self.readout(s, v, x, xv, w, n_inv, b_idx, src, dst, u, u6_e, env, rbf_e)
+
+    def forward(
+        self,
+        p: torch.Tensor,
+        R_body: torch.Tensor,
+        I_body: torch.Tensor,
+        *,
+        gravity: torch.Tensor | None = None,
+        create_graph: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        def _fn(pi: torch.Tensor, Ri: torch.Tensor) -> torch.Tensor:
+            return self.energy(pi, Ri, I_body, gravity=gravity)
+
+        return energy_force_torque(_fn, p, R_body, create_graph=create_graph)
+
+
+class LiePoissonSplittingIntegrator:
+    """Symmetric 2nd-order Lie-Poisson splitting integrator on ``(R^3 x R^3 x SO(3) x so(3)*)^N``.
+
+    Supports arbitrary full SPD body inertia tensors ``I_i^b = Q_i diag(I_1, I_2, I_3) Q_i^T``
+    via eigendecomposition into each body's principal frame. Each free-rotor elementary step
+    updates ``R~ <- R~ exp(theta_k e_k)`` and ``pi~ <- exp(-theta_k e_k) pi~``, preserving:
+      - ``R_i in SO(3)`` (``||R_i^T R_i - I||_F ~ 1e-14``, ``det(R_i) = 1``) at every step,
+      - Body Casimir invariants ``||pi_i||_2^2`` to machine precision during **free rotation**
+        (when ``tau_i = 0``; under nonzero coupling torques bodies exchange angular momentum
+        while conserving total spatial angular momentum ``sum_i (p_i x P_i + R_i pi_i)``),
+      - Spatial angular momentum during free rotation identically,
+      - Time-reversibility and bounded energy drift over multi-thousand-step rollouts.
+    """
+
+    def __init__(self, masses: torch.Tensor, I_body: torch.Tensor) -> None:
+        # masses: (B, N), I_body: (B, N, 3, 3) full SPD
+        self.masses = masses
+        self.I_body = I_body
+        evals, evecs = torch.linalg.eigh(0.5 * (I_body + I_body.transpose(-1, -2)))
+        if torch.any(evals <= 0.0):
+            raise ValueError("All inertia tensors must be strictly positive definite (SPD).")
+        # Ensure proper rotation Q in SO(3) (det(Q) = +1)
+        det = torch.det(evecs)
+        sign = torch.where(det < 0, -torch.ones_like(det), torch.ones_like(det)).unsqueeze(-1)
+        evecs_so = evecs.clone()
+        evecs_so[..., :, 0] = evecs_so[..., :, 0] * sign
+        self.I_prin = evals          # (B, N, 3)
+        self.Q = evecs_so            # (B, N, 3, 3) in SO(3)
+
+    @staticmethod
+    def _rot_axis(axis: int, theta: torch.Tensor) -> torch.Tensor:
+        """Exact elementary rotation matrix ``exp(theta hat(e_axis))``."""
+        c = torch.cos(theta)
+        s = torch.sin(theta)
+        z = torch.zeros_like(theta)
+        o = torch.ones_like(theta)
+        if axis == 0:
+            r0 = torch.stack((o, z, z), dim=-1)
+            r1 = torch.stack((z, c, -s), dim=-1)
+            r2 = torch.stack((z, s, c), dim=-1)
+        elif axis == 1:
+            r0 = torch.stack((c, z, s), dim=-1)
+            r1 = torch.stack((z, o, z), dim=-1)
+            r2 = torch.stack((-s, z, c), dim=-1)
+        else:
+            r0 = torch.stack((c, -s, z), dim=-1)
+            r1 = torch.stack((s, c, z), dim=-1)
+            r2 = torch.stack((z, z, o), dim=-1)
+        return torch.stack((r0, r1, r2), dim=-2)
+
+    def _free_rotor_substep(
+        self,
+        R_prin: torch.Tensor,
+        pi_prin: torch.Tensor,
+        axis: int,
+        h: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        theta = h * pi_prin[..., axis] / self.I_prin[..., axis]
+        S = self._rot_axis(axis, theta)
+        R_new = torch.matmul(R_prin, S)
+        pi_new = torch.matmul(S.transpose(-1, -2), pi_prin.unsqueeze(-1)).squeeze(-1)
+        return R_new, pi_new
+
+    def free_rotor_step(
+        self,
+        R_body: torch.Tensor,
+        pi_body: torch.Tensor,
+        dt: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Symmetric 2nd-order McLachlan/Leimkuhler-Reich free asymmetric top step."""
+        R_prin = torch.matmul(R_body, self.Q)
+        pi_prin = torch.matmul(self.Q.transpose(-1, -2), pi_body.unsqueeze(-1)).squeeze(-1)
+        for axis, h in ((0, 0.5 * dt), (1, 0.5 * dt), (2, dt), (1, 0.5 * dt), (0, 0.5 * dt)):
+            R_prin, pi_prin = self._free_rotor_substep(R_prin, pi_prin, axis, h)
+        R_out = torch.matmul(R_prin, self.Q.transpose(-1, -2))
+        pi_out = torch.matmul(self.Q, pi_prin.unsqueeze(-1)).squeeze(-1)
+        return R_out, pi_out
+
+    def kinetic_energy(self, P: torch.Tensor, pi_body: torch.Tensor) -> torch.Tensor:
+        t_lin = 0.5 * ((P * P).sum(dim=-1) / self.masses).sum(dim=-1)
+        pi_prin = torch.matmul(self.Q.transpose(-1, -2), pi_body.unsqueeze(-1)).squeeze(-1)
+        t_rot = 0.5 * ((pi_prin * pi_prin) / self.I_prin).sum(dim=(-2, -1))
+        return t_lin + t_rot
+
+    def step(
+        self,
+        force_torque_fn: Callable[[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+        p: torch.Tensor,
+        P: torch.Tensor,
+        R_body: torch.Tensor,
+        pi_body: torch.Tensor,
+        dt: float,
+        *,
+        F_cur: torch.Tensor | None = None,
+        tau_cur: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        if F_cur is None or tau_cur is None:
+            _U0, F_cur, tau_cur = force_torque_fn(p, R_body)
+        P_half = P + 0.5 * dt * F_cur
+        pi_half = pi_body + 0.5 * dt * tau_cur
+
+        p_new = p + 0.5 * dt * (P_half / self.masses.unsqueeze(-1))
+        R_new, pi_rot = self.free_rotor_step(R_body, pi_half, dt)
+        p_new = p_new + 0.5 * dt * (P_half / self.masses.unsqueeze(-1))
+
+        U_new, F_new, tau_new = force_torque_fn(p_new, R_new)
+        P_new = P_half + 0.5 * dt * F_new
+        pi_new = pi_rot + 0.5 * dt * tau_new
+        return p_new, P_new, R_new, pi_new, U_new, F_new, tau_new
+
+

@@ -1,0 +1,209 @@
+{
+  "environment": {
+    "timestamp_utc": "2026-12-28T20:22:34.362179+00:00",
+    "git": {
+      "commit": "e01be35a59302a39dc811e7d5ee1287dc7e0a9ea",
+      "short_commit": "e01be35",
+      "branch": "feat/rigid-body-robotics-v1",
+      "dirty": true
+    },
+    "platform": "Windows-11-10.0.26300-SP0",
+    "python": "3.12.10",
+    "torch": "2.16.0+cpu",
+    "numpy": "2.5.5",
+    "has_e3nn": false,
+    "device": "cpu",
+    "cuda_available": false
+  },
+  "all_passed": true,
+  "reports": {
+    "BrauerRigidBody (chiral SO3, free)": {
+      "passed": true,
+      "expect_chiral": true,
+      "with_gravity": false,
+      "architectural_guarantees": [
+        {
+          "property": "Joint SE(3) equivariance (U, F, body tau)",
+          "max_err": 3.3306690738754696e-16,
+          "details": {
+            "U": 3.3306690738754696e-16,
+            "F": 5.551115123125783e-17,
+            "tau_body": 6.938893903907228e-17
+          }
+        },
+        {
+          "property": "Improper O(3) chirality check (det=-1)",
+          "max_err": 0.002191103774960467,
+          "details": {
+            "expect_chiral": true
+          }
+        },
+        {
+          "property": "T(3) translation invariance",
+          "max_err": 6.938893903907228e-17,
+          "details": {
+            "U": 0.0,
+            "F": 6.938893903907228e-17,
+            "tau_body": 4.163336342344337e-17
+          }
+        },
+        {
+          "property": "Net linear force conservation sum_i F_i = 0",
+          "max_err": 1.3877787807814457e-17
+        },
+        {
+          "property": "Spatial angular torque balance sum_i (p_i x F_i + R_i tau_i) = 0",
+          "max_err": 5.117434254131581e-17
+        },
+        {
+          "property": "Identical-body S_N permutation",
+          "max_err": 9.71445146547012e-17,
+          "details": {
+            "U": 0.0,
+            "F": 9.71445146547012e-17,
+            "tau_body": 3.469446951953614e-17
+          }
+        }
+      ],
+      "numerically_verified": [
+        {
+          "property": "Central FD force check F == -dU/dp",
+          "max_err": 1.3953281564026143e-10,
+          "atol": 1e-07
+        },
+        {
+          "property": "Lie-group central FD body torque check",
+          "max_err": 9.351169664995052e-11,
+          "atol": 1e-07
+        }
+      ],
+      "notes": [
+        "Body-frame torque tau_i is left-trivialized, so under spatial rotation R_i -> g R_i, tau_i is invariant while spatial torque R_i tau_i rotates as g(R_i tau_i).",
+        "Under fixed uniform gravity g, the surviving spatial symmetry subgroup of (F, tau) is SO(2)_{g_hat} |x R^3 (all 3D translations plus rotations about g_hat), not merely SO(2); vertical translation shifts U by -M g.t."
+      ],
+      "tolerances": {
+        "se3_energy_atol": 1e-11,
+        "se3_force_atol": 1e-11,
+        "se3_torque_atol": 1e-11,
+        "translation_energy_atol": 1e-11,
+        "translation_force_atol": 1e-11,
+        "translation_torque_atol": 1e-11,
+        "permutation_energy_atol": 1e-11,
+        "permutation_force_atol": 1e-11,
+        "permutation_torque_atol": 1e-11,
+        "total_force_conservation_atol": 1e-11,
+        "total_spatial_torque_conservation_atol": 1e-11,
+        "central_fd_force_atol": 1e-07,
+        "central_fd_torque_atol": 1e-07,
+        "central_fd_eps": 1e-06,
+        "chiral_reflection_min_diff": 1e-06,
+        "gravity_so2_atol": 1e-11,
+        "gravity_tilt_min_diff": 1e-05
+      }
+    },
+    "BrauerRigidBody (chiral SO3, fixed gravity g)": {
+      "passed": true,
+      "expect_chiral": true,
+      "with_gravity": true,
+      "architectural_guarantees": [
+        {
+          "property": "Joint SE(3) equivariance (U, F, body tau)",
+          "max_err": 2.7755575615628914e-16,
+          "details": {
+            "U": 2.7755575615628914e-16,
+            "F": 3.469446951953614e-17,
+            "tau_body": 3.122502256758253e-17
+          }
+        },
+        {
+          "property": "Improper O(3) chirality check (det=-1)",
+          "max_err": 0.004644903296459613,
+          "details": {
+            "expect_chiral": true
+          }
+        },
+        {
+          "property": "Fixed-g SO(2) rotation equivariance (about g_hat)",
+          "max_err": 2.220446049250313e-16
+        },
+        {
+          "property": "Fixed-g T(3) translation equivariance (F, tau)",
+          "max_err": 2.42861286636753e-17,
+          "details": {
+            "U_shift": 2.220446049250313e-16,
+            "F": 2.42861286636753e-17,
+            "tau_body": 1.3877787807814457e-17
+          }
+        },
+        {
+          "property": "Tilted rotation breaks fixed-g symmetry",
+          "max_err": 0.004838933605535722
+        },
+        {
+          "property": "Identical-body S_N permutation",
+          "max_err": 1.1102230246251565e-16,
+          "details": {
+            "U": 1.1102230246251565e-16,
+            "F": 5.551115123125783e-17,
+            "tau_body": 1.3877787807814457e-17
+          }
+        }
+      ],
+      "numerically_verified": [
+        {
+          "property": "Central FD force check F == -dU/dp",
+          "max_err": 1.5695364105616783e-10,
+          "atol": 1e-07
+        },
+        {
+          "property": "Lie-group central FD body torque check",
+          "max_err": 1.2448880815085772e-10,
+          "atol": 1e-07
+        }
+      ],
+      "notes": [
+        "Body-frame torque tau_i is left-trivialized, so under spatial rotation R_i -> g R_i, tau_i is invariant while spatial torque R_i tau_i rotates as g(R_i tau_i).",
+        "Under fixed uniform gravity g, the surviving spatial symmetry subgroup of (F, tau) is SO(2)_{g_hat} |x R^3 (all 3D translations plus rotations about g_hat), not merely SO(2); vertical translation shifts U by -M g.t."
+      ],
+      "tolerances": {
+        "se3_energy_atol": 1e-11,
+        "se3_force_atol": 1e-11,
+        "se3_torque_atol": 1e-11,
+        "translation_energy_atol": 1e-11,
+        "translation_force_atol": 1e-11,
+        "translation_torque_atol": 1e-11,
+        "permutation_energy_atol": 1e-11,
+        "permutation_force_atol": 1e-11,
+        "permutation_torque_atol": 1e-11,
+        "total_force_conservation_atol": 1e-11,
+        "total_spatial_torque_conservation_atol": 1e-11,
+        "central_fd_force_atol": 1e-07,
+        "central_fd_torque_atol": 1e-07,
+        "central_fd_eps": 1e-06,
+        "chiral_reflection_min_diff": 1e-06,
+        "gravity_so2_atol": 1e-11,
+        "gravity_tilt_min_diff": 1e-05
+      }
+    }
+  },
+  "reference_rollout_float64": {
+    "rigid4": {
+      "max_rel_e_drift": 2.6599017434785922e-05,
+      "max_p_drift": 4.9916668021232624e-15,
+      "max_l_drift": 2.1779245074071696e-12,
+      "max_casimir_drift": 14.053969841793789,
+      "max_so3_orth_err": 1.9475532297974496e-12,
+      "max_so3_det_err": 1.705857677336553e-12,
+      "free_rotor_casimir_drift": 2.1362877089454763e-12
+    },
+    "rigid6": {
+      "max_rel_e_drift": 2.1587718446584212e-05,
+      "max_p_drift": 5.9396931817445875e-15,
+      "max_l_drift": 8.262834860772728e-13,
+      "max_casimir_drift": 33.546409938474525,
+      "max_so3_orth_err": 2.0874413309002193e-12,
+      "max_so3_det_err": 2.1236346015029994e-12,
+      "free_rotor_casimir_drift": 2.171856306487181e-12
+    }
+  }
+}

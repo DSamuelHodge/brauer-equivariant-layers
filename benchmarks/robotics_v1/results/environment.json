@@ -1,0 +1,16 @@
+{
+  "timestamp_utc": "2026-12-28T20:22:34.362179+00:00",
+  "git": {
+    "commit": "e01be35a59302a39dc811e7d5ee1287dc7e0a9ea",
+    "short_commit": "e01be35",
+    "branch": "feat/rigid-body-robotics-v1",
+    "dirty": true
+  },
+  "platform": "Windows-11-10.0.26300-SP0",
+  "python": "3.12.10",
+  "torch": "2.16.0+cpu",
+  "numpy": "2.5.5",
+  "has_e3nn": false,
+  "device": "cpu",
+  "cuda_available": false
+}
