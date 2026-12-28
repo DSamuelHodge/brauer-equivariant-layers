@@ -218,3 +218,122 @@ def test_brauer_alg_full_physical_and_group_invariants(readout: str, chiral: boo
             Rm = R.clone(); Rm[:, i, a] -= eps
             fd = -(model.energy(Rp) - model.energy(Rm)) / (2 * eps)
             torch.testing.assert_close(fd, F0[:, i, a], atol=1e-7, rtol=1e-7)
+
+
+@pytest.mark.parametrize("cutoff_type", ["cosine", "polynomial"])
+@pytest.mark.parametrize("n_hops,readout,chiral", [
+    (1, "node", False),
+    (1, "edge", False),
+    (1, "undirected_edge", False),
+    (2, "undirected_edge", False),
+    (1, "edge", True),
+    (1, "undirected_edge", True),
+])
+def test_neighbor_list_matches_all_pairs_and_invariants(
+    cutoff_type: str, n_hops: int, readout: str, chiral: bool
+) -> None:
+    torch.manual_seed(41)
+    z_types = torch.tensor([6, 6, 8, 1, 1, 1, 1, 1, 1], dtype=torch.long)
+    # Tight cutoff drops real pairs so we test active pruning, not just full-graph parity
+    rcut = 1.65
+    m_all = BrauerAlgMD17EnergyForce(
+        z_types, c_s=8, c_v=4, c_m=3, rcut=rcut, cutoff_type=cutoff_type,
+        n_hops=n_hops, readout=readout, chiral=chiral, hidden=16, impl="fast", neighbor_list=False
+    ).double()
+    with torch.no_grad():
+        for alg in m_all.alg_layers:
+            alg.linear.bias_weight.normal_(0.0, 0.2)
+    m_nl = BrauerAlgMD17EnergyForce(
+        z_types, c_s=8, c_v=4, c_m=3, rcut=rcut, cutoff_type=cutoff_type,
+        n_hops=n_hops, readout=readout, chiral=chiral, hidden=16, impl="fast", neighbor_list=True
+    ).double()
+    m_nl.load_state_dict(m_all.state_dict())
+
+    R0 = torch.randn(3, 9, 3, dtype=torch.float64) * 1.15
+    R0 = R0 - R0.mean(dim=1, keepdim=True)
+    stats = m_nl.neighbor_stats(R0)
+    assert 0.0 < stats["density"] < 0.85, f"Expected active pruning, got {stats}"
+
+    Et = torch.randn(3, dtype=torch.float64)
+    Ft = torch.randn_like(R0)
+
+    Ra = R0.clone().requires_grad_(True)
+    Ea, Fa = m_all(Ra, create_graph=True)
+    ((Ea - Et).pow(2).mean() + 10.0 * (Fa - Ft).pow(2).mean()).backward()
+
+    Rb = R0.clone().requires_grad_(True)
+    Eb, Fb = m_nl(Rb, create_graph=True)
+    ((Eb - Et).pow(2).mean() + 10.0 * (Fb - Ft).pow(2).mean()).backward()
+
+    torch.testing.assert_close(Eb, Ea, atol=1e-12, rtol=1e-12)
+    torch.testing.assert_close(Fb, Fa, atol=1e-12, rtol=1e-12)
+    for (n, pb), (_, pa) in zip(m_nl.named_parameters(), m_all.named_parameters()):
+        if pa.grad is not None:
+            torch.testing.assert_close(pb.grad, pa.grad, atol=1e-11, rtol=1e-11, msg=f"grad mismatch on {n}")
+
+    # Full invariants under active pruning
+    m_nl.eval()
+    E0, F0 = m_nl(R0, create_graph=False)
+    g_so = sample_group_element("SO", 3, generator=torch.Generator().manual_seed(7), dtype=torch.float64)
+    E_so, F_so = m_nl(torch.einsum("ij,bnj->bni", g_so, R0), create_graph=False)
+    torch.testing.assert_close(E_so, E0, atol=1e-11, rtol=1e-11)
+    torch.testing.assert_close(F_so, torch.einsum("ij,bnj->bni", g_so, F0), atol=1e-11, rtol=1e-11)
+
+    t = torch.randn(3, 1, 3, dtype=torch.float64) * 5.0
+    Et0, Ft0 = m_nl(R0 + t, create_graph=False)
+    torch.testing.assert_close(Et0, E0, atol=1e-12, rtol=1e-12)
+    torch.testing.assert_close(Ft0, F0, atol=1e-12, rtol=1e-12)
+
+    perm = torch.tensor([1, 0, 2, 5, 3, 8, 4, 7, 6], dtype=torch.long)
+    Ep, Fp = m_nl(R0[:, perm, :], create_graph=False)
+    torch.testing.assert_close(Ep, E0, atol=1e-12, rtol=1e-12)
+    torch.testing.assert_close(Fp, F0[:, perm, :], atol=1e-12, rtol=1e-12)
+
+    assert F0.sum(dim=1).abs().max().item() < 1e-12
+    assert torch.linalg.cross(R0, F0, dim=-1).sum(dim=1).abs().max().item() < 1e-12
+
+
+@pytest.mark.parametrize("cutoff_type", ["cosine", "polynomial"])
+def test_neighbor_list_cutoff_continuity_and_empty_graph(cutoff_type: str) -> None:
+    torch.manual_seed(53)
+    z_types = torch.tensor([6, 8, 1], dtype=torch.long)
+    rcut = 2.0
+    m = BrauerAlgMD17EnergyForce(
+        z_types, c_s=8, c_v=4, c_m=3, rcut=rcut, cutoff_type=cutoff_type,
+        n_hops=1, readout="undirected_edge", hidden=16, impl="fast", neighbor_list=True
+    ).double().eval()
+
+    # Empty neighbor list (all pairs well beyond rcut)
+    R_far = torch.tensor([[[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]]], dtype=torch.float64)
+    E_far, F_far = m(R_far, create_graph=False)
+    assert torch.isfinite(E_far).all() and torch.isfinite(F_far).all()
+    assert F_far.abs().max().item() < 1e-14
+
+    # Isolated dimer crossing r = rcut isolates the cutoff edge cleanly (r > rcut has F = dF = 0)
+    z_dim = torch.tensor([6, 8], dtype=torch.long)
+    md = BrauerAlgMD17EnergyForce(
+        z_dim, c_s=8, c_v=4, c_m=3, rcut=rcut, cutoff_type=cutoff_type,
+        n_hops=1, readout="undirected_edge", hidden=16, impl="fast", neighbor_list=True
+    ).double().eval()
+    delta = 1e-5
+    Es, Fs, dFs = [], [], []
+    for r in (rcut - delta, rcut + delta):
+        R = torch.tensor([[[0.0, 0.0, 0.0], [r, 0.0, 0.0]]], dtype=torch.float64, requires_grad=True)
+        E, F = md(R, create_graph=True)
+        if F.requires_grad:
+            g = torch.autograd.grad(F[0, 1, 0], R, retain_graph=False)[0]
+            dF = g[0, 1, 0].item()
+        else:
+            dF = 0.0
+        Es.append(E.item())
+        Fs.append(F[0, 1, 0].item())
+        dFs.append(dF)
+
+    assert abs(Es[0] - Es[1]) < 1e-9
+    assert abs(Fs[0] - Fs[1]) < 1e-5
+    if cutoff_type == "polynomial":
+        # C^2 quintic envelope ensures Hessian / dF/dr is continuous across rcut too!
+        assert abs(dFs[0] - dFs[1]) < 1e-4
+    else:
+        # C^1 cosine envelope has continuous E and F, but non-zero second-derivative jump at rcut
+        assert abs(dFs[0] - dFs[1]) > 1e-4
