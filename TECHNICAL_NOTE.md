@@ -607,9 +607,43 @@ To freeze the Stage 3 protocol without adding further optimization features, [`b
   - `salicylic (N=16)`: `BrauerAlg` `18.59 s | 67.66 / 294.31 MB | E=1.128±0.123 | F=3.544±0.147` vs `e3nn-Gate` `78.17 s | 212.37 / 531.79 MB | E=1.633±0.182 | F=4.777±0.604` (**`4.20×`** faster, **`3.14×`** less saved / **`1.81×`** less peak alloc VRAM).
   - `aspirin (N=21)`: `BrauerAlg` `22.32 s | 112.83 / 446.30 MB | E=2.162±0.132 | F=4.062±0.357` vs `e3nn-Gate` `133.24 s | 370.26 / 831.52 MB | E=2.872±0.272 | F=5.633±0.441` (**`5.97×`** faster, **`3.28×`** less saved / **`1.86×`** less peak alloc VRAM).
 
+### 6.14 Periodic Materials Benchmark v1 (`periodic_v1`)
+
+Built on the promoted shared core (`brauer_equivariant/physical.py`: `BrauerCartesianInteraction`, `BrauerInvariantReadout`, exact reciprocal-lattice triclinic `periodic_radius_graph`, and `energy_force_stress`), [`benchmarks/periodic_v1/`](benchmarks/periodic_v1/) extends validation from isolated molecules to 3D periodic crystals via `BrauerPeriodicCrystalPotential`:
+
+- **Dataset scope (explicitly empirical potential, not DFT):** Offline exact `float64` **Stillinger–Weber (1985) Silicon** (`Si`, $Z=14$, 8-atom diamond cubic cell, equilibrium cohesive energy $\approx -4.336\text{ eV/atom}$, zero equilibrium force), covering homogeneous isotropic/uniaxial strain, triclinic shear, unimodular $GL_3(\mathbb{Z})$ basis change, and 64-atom `2×2×2` supercell OOD evaluation. Optional `--data-npz` loads user-supplied external crystal snapshots with no auto-download.
+- **Periodic conservation caveat:** Global rigid-body torque $\sum_i R_i \times F_i$ is **not** conserved under periodic cell wrapping; the exact periodic guarantees are rotational invariance of $E(R g^T, L g^T)$, zero net force $\sum_i F_i = 0$, symmetric Cauchy stress $\sigma = \sigma^T$, wrapping invariance, $GL_3(\mathbb{Z})$ basis invariance, and supercell extensivity.
+- **Verified CPU `float64` audit (`benchmarks/periodic_v1/results/INVARIANTS.md`, `all_passed=True`):** $SO(3)$ / $O(3)$ / $GL_3(\mathbb{Z})$ `8.88e-16`, $T(3)$ `1.11e-15`, PBC wrapping `9.21e-16`, `2×2×2` supercell extensivity `8.77e-16`, species-aware $S_N$ `6.66e-16`, net force `4.77e-17`, stress symmetry `0.00e+00`, central FD force `5.90e-10`, central FD stress `8.62e-12`.
+- **Deferred work:** Fixed-capacity padded neighbor lists (`max_edges`) for static CUDA Graph capture on variable-neighbor crystals are deferred to a separate performance PR after baselines are frozen; full 3-seed GPU + `e3nn-Gate` periodic runs are staged for Colab T4/L4.
+
+### 6.15 Rigid-Body Robotics Benchmark v1 (`robotics_v1`)
+
+Built on the **exact same** `BrauerCartesianInteraction` + `BrauerInvariantReadout` core (`chiral=True` for proper $SO(3)$), [`benchmarks/robotics_v1/`](benchmarks/robotics_v1/) validates coupled asymmetric rigid bodies ($N=4, 6$) with full non-diagonal SPD inertia tensors $I_i^b \in \mathrm{Sym}^+(3)$ (evolving directly as native rank-2 tensors $I_i^w = R_i I_i^b R_i^T$ through `OrthogonalAlgebraicLayer`), left-trivialized Lie-group body torques $\tau_i = -\mathrm{vee}(M_i - M_i^T)$ (exact factor of 2), and 2,000-step `LiePoissonSplittingIntegrator` rollouts:
+
+- **Scope:** Articulated kinematic chains and MuJoCo inverse dynamics are explicitly deferred to `robotics_v2`.
+- **Surviving fixed-gravity spatial subgroup:** Under fixed uniform gravity $\mathbf{g}$ ($\hat{\mathbf{g}} = \mathbf{g}/\|\mathbf{g}\|_2$), the surviving spatial symmetry subgroup acting on $(p, R)$ for $(F, \tau)$ is **$SO(2)_{\hat{\mathbf{g}}} \ltimes \mathbb{R}^3$** (equivalently $SE(2)_{\hat{\mathbf{g}}} \times \mathbb{R}_{\hat{\mathbf{g}}}$: all 3D translations plus rotations about $\hat{\mathbf{g}}$), **not** merely $SO(2)$. Vertical translations shift the physical gravitational energy $U_g$ by $-M \mathbf{g} \cdot t$ while leaving $(F, \tau)$ strictly invariant; joint $SE(3)$ rotates $(p, R, \mathbf{g})$ together.
+- **Free-rotor vs coupled Casimir distinction:** Each free-rotor Lie–Poisson splitting substep preserves individual body Casimirs $\|\pi_i\|_2^2$ identically ($\tau_i = 0$); in coupled motion ($\tau_i \ne 0$), bodies exchange angular momentum while conserving total spatial angular momentum $L = \sum_i (p_i \times P_i + R_i \pi_i)$.
+- **Verified CPU `float64` audit (`benchmarks/robotics_v1/results/TABLES.md`, `all_passed=True`):**
+  - Free chiral $SO(3)$: joint $SE(3)$ `3.33e-16`, improper $O(3)$ chirality `2.19e-03`, $T(3)$ `6.94e-17`, net force `1.39e-17`, spatial torque balance `5.12e-17`, $S_N$ `9.71e-17`, FD force `1.40e-10`, Lie-FD torque `9.35e-11`.
+  - Fixed gravity $\mathbf{g}$: joint $SE(3)$ `2.78e-16`, fixed-$\mathbf{g}$ $SO(2)$ `2.22e-16`, fixed-$\mathbf{g}$ $T(3)$ `2.43e-17`, tilted rotation break `4.84e-03`, improper $O(3)$ chirality `4.64e-03`.
+  - **2,000-step `float64` Lie–Poisson conservation:** `rigid4` (`E=2.66e-05`, `P=4.99e-15`, `L=2.18e-12`, free-rotor Casimir `2.14e-12`, $SO(3)$ orth `1.95e-12`, det `1.71e-12`); `rigid6` (`E=2.16e-05`, `P=5.94e-15`, `L=8.26e-13`, free-rotor Casimir `2.17e-12`, $SO(3)$ orth `2.09e-12`, det `2.12e-12`).
+- **Pending GPU validation:** Full 3-seed GPU + `e3nn-Gate` SO(3) rigid-body runs are staged for Colab T4/L4.
+
 ---
 
 ## 7. When to Use Brauer Layers vs Irrep (`e3nn`) and Symplectic (`SympNet`) Methods
+
+### 7.1 Unified Algebraic Foundation Across Physical Domains
+
+A single promoted algebraic backbone (`brauer_equivariant/physical.py`: `BrauerCartesianInteraction` + `BrauerInvariantReadout` + `OrthogonalAlgebraicLayer`), shared trainer (`training.py`), and shared `float64` audit harness (`audit.py`) now instantiate three structurally distinct physical domains with strict separation between architectural guarantees, numerical verification, and empirical performance:
+
+| Domain / Suite | Symmetry Group | Native Tensor Objects | Architectural Guarantees (`float64` audited) | Empirical Status |
+|---|---|---|---|---|
+| **Molecules** (`molecular_v1`) | $O(3)$/$SO(3)$, $T(3)$, $S_N$ | Bond vectors $u$, rank-2 moments $X_i$ | $E, F$ equiv (`<= 2.78e-16`), $\sum F = 0$, $\sum r \times F = 0$, $C^2$ cutoff | Frozen **T4** 4-mol × 3-seed (`2.00–5.97×` faster vs `e3nn-Gate`) |
+| **Periodic Materials** (`periodic_v1`) | $O(3) \ltimes \mathbb{R}^3 / \Lambda$, $GL_3(\mathbb{Z})$, $S_N$ | Periodic displacements, rank-2 moments, Cauchy stress $\sigma$ | $O(3)/GL_3(\mathbb{Z}) = 8.88e-16$, wrap `9.21e-16`, `2×2×2` `8.77e-16`, $\sum F = 0$, $\sigma = \sigma^T = 0$ | CPU `float64` audit frozen (SW-Si, **not DFT**); GPU + `e3nn` staged |
+| **Rigid-Body Robotics** (`robotics_v1`) | $SE(3)$ (chiral $SO(3)$); fixed-$\mathbf{g}$ $SO(2)_{\hat{\mathbf{g}}} \ltimes \mathbb{R}^3$ | Body axes $R_i$, full SPD inertia $I_i^w = R_i I_i^b R_i^T$, optional $\mathbf{g}$ | $SE(3) = 3.33e-16$, $\sum F = 0$, $\sum(p \times F + R\tau) = 0$, 2k-step Lie–Poisson (`P <= 5.94e-15`, `L <= 2.18e-12`, free Casimir `<= 2.17e-12`) | CPU `float64` audit frozen (`N=4,6`); GPU + `e3nn` staged; `robotics_v2` for chains/MuJoCo |
+
+### 7.2 Method Regime Boundaries
 
 The empirical evidence makes the regime boundaries explicit:
 
