@@ -188,6 +188,7 @@ def test_brauer_alg_sympgnn_equivariance_and_fast_grad_parity(mode: str) -> None
         if getattr(model.alg.linear, "bias_weight", None) is not None:
             model.alg.linear.bias_weight.normal_(0.0, 0.3)
         model.alg.gate_mlp[2].bias.normal_(0.0, 0.2)
+    assert model._fast_sp22_ok, "Expected 0-indexed canonical Sp(4) (2,2) fast path to engage!"
     torch.testing.assert_close(model.fast_energy(z), model.energy(z), atol=1e-12, rtol=1e-12)
     rhs_auto = model(z, create_graph=False)
     torch.testing.assert_close(
@@ -228,3 +229,57 @@ def test_baselines_fast_grad_parity_and_henon_symplecticity() -> None:
         rhs_fast = make_fast_ham_rhs(model, omega)(z)
         rhs_auto = model(z, create_graph=False)
         torch.testing.assert_close(rhs_fast, rhs_auto, atol=1e-11, rtol=1e-11)
+
+
+def test_cuda_v4_predictor_and_source_sanity() -> None:
+    from baselines import sp4_alg_cuda
+
+    # 3rd-order Lagrange midpoint predictor must be exact on arbitrary quadratics z(t) = c0 + c1*t + c2*t^2
+    gen = torch.Generator().manual_seed(42)
+    c0 = torch.randn(4, 8, 4, generator=gen, dtype=torch.float64)
+    c1 = torch.randn(4, 8, 4, generator=gen, dtype=torch.float64)
+    c2 = torch.randn(4, 8, 4, generator=gen, dtype=torch.float64)
+    z_nm2 = c0 + c1 * (-2.0) + c2 * 4.0
+    z_nm1 = c0 + c1 * (-1.0) + c2 * 1.0
+    z_n = c0
+    z_mid_true = c0 + c1 * 0.5 + c2 * 0.25
+    z_mid_pred = sp4_alg_cuda.quadratic_midpoint_predictor(z_n, z_nm1, z_nm2)
+    torch.testing.assert_close(z_mid_pred, z_mid_true, atol=1e-14, rtol=1e-14)
+
+    # Structural sanity checks on CUDA v4 source (always run, even on CPU-only hosts)
+    src = sp4_alg_cuda._CUDA_SRC
+    for sym in (
+        "cooperative_groups.h",
+        "Sp4WeightsT",
+        "load_weights_smem",
+        "sp4_alg_site_v4_noncoop",
+        "sp4_alg_midpoint_v4_coop",
+        "cudaLaunchCooperativeKernel",
+        "__syncwarp(MASK4)",
+    ):
+        assert sym in src, f"Missing expected CUDA v4 symbol: {sym}"
+
+    # Verify template shape helper matches BrauerAlgSympGNN defaults
+    omega = symplectic_form(4, dtype=torch.float64)
+    for mode, expected in (("full", True), ("trace_r2", True)):
+        m = BrauerAlgSympGNN(node_dim=4, omega=omega, window=4, hidden_channels=2, mlp_hidden=24, mode=mode).double()
+        g1 = m.alg.gate_mlp[0]
+        s1 = m.site_mlp[0]
+        assert (
+            sp4_alg_cuda._matches_v4_template(
+                m.window, m.use_i4, g1.weight.shape[1], g1.weight.shape[0], s1.weight.shape[1], s1.weight.shape[0]
+            )
+            is expected
+        )
+
+    # Live CUDA parity check when running on a GPU host
+    if torch.cuda.is_available():
+        m = BrauerAlgSympGNN(node_dim=4, omega=omega.cuda(), window=4, hidden_channels=2, mlp_hidden=24, mode="full").double().cuda().eval()
+        with torch.no_grad():
+            m.alg.linear.bias_weight.normal_(0.0, 0.25)
+        zt = torch.randn(6, 16, 4, dtype=torch.float64, device="cuda") * 0.4
+        res = sp4_alg_cuda.benchmark_sp4_cuda_kernels(m, zt, dt=0.02, max_iters=12, warmup=2, repeats=5)
+        for kn in ("v3b", "v4_noncoop", "v4_coop"):
+            if kn in res:
+                assert res[kn]["rhs_parity"] <= 1e-11, f"{kn} RHS parity failed: {res[kn]}"
+                assert res[kn]["step_parity"] <= 1e-11, f"{kn} step parity failed: {res[kn]}"

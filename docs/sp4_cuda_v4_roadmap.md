@@ -1,4 +1,4 @@
-# CUDA `v3b` → `v4` Optimization Roadmap (`BrauerAlgSympGNN`)
+# CUDA `v3b` → `v4` Optimization Roadmap & Implementation Status (`BrauerAlgSympGNN`)
 
 Baseline merged in PR #12 (`main` at `9537b4b`, verified live on NVIDIA L4, `D=64`, `B=6`, `N=16`, `dt=0.02`, `max_iters=12`, `float64`):
 
@@ -7,27 +7,36 @@ Baseline merged in PR #12 (`main` at `9537b4b`, verified live on NVIDIA L4, `D=6
 | `BrauerAlg (full)` `v3b` | `0.704` | `7.0 s` | `3.11e-14` | **1.28× faster** |
 | `BrauerAlg (trace_r2)` `v3b` | `0.587` | `5.9 s` | `9.77e-15` | **1.54× faster** |
 
-## Highest-Leverage Targets for `v4`
+## Implemented in PR #13 (`examples/baselines/sp4_alg_cuda.py`)
 
-1. **Single-kernel persistent midpoint (`cooperative_groups::grid.sync()`):**
-   - Right now `v3b` launches `28` sequential kernels per step (`14 × (sp4_alg_site_v3 + sp4_gather_omega_update_v3)`).
-   - For `B=6, N=16` (`96` blocks), a single cooperative launch keeps `z`, `mid`, `gx0`, `gx1`, and all MLP weights resident across all 14 iterations with `grid.sync()` instead of kernel boundaries.
-   - Expected win: cuts `~2–4 μs × 28` launch/barrier latency (~`0.08–0.15 ms/step`).
+1. **Zero-loop `BrauerAlgSympGNN.fast_energy` bugfix (`examples/baselines/hybrids.py`):**
+   - Fixed `_fast_sp22_ok` from 1-indexed `((1, 2), (3, 4))` to 0-indexed `((0, 1), (2, 3))` so both `fast_energy` and `make_sp4_alg_analytic_rhs` actually engage instead of silently falling back to `energy`.
+   - Added hard regression assertion in `tests/test_sp_crown.py` (passes `1e-12` parity with nonzero `bias_weight`).
 
-2. **Cache model weights in `__constant__` / shared memory (`__shared__`):**
-   - All `921` FP64 parameters of `BrauerAlg (full)` total only **`7.4 KB`** — fits **~6× over** inside `__constant__` (64 KB) or shared memory (48–100 KB/SM), eliminating repeated L1/L2 pointer chasing across `s1_w, s2_w, s3_w, g1_w, g2_w, w_lin, pl, pr`.
+2. **Single-kernel persistent cooperative-grid midpoint (`v4_coop`):**
+   - `sp4_alg_midpoint_v4_coop` uses `cooperative_groups::this_grid().sync()` to collapse all `28` sequential launches (`14 × (site + gather_update)`) into **1 cooperative kernel launch** per step.
+   - Keeps `z`, `mid`, `gx0`, and `gx1` (~24 KB for `B=6, N=16`) L2-resident across all iterations.
+   - Runtime checks `cudaDevAttrCooperativeLaunch` and `cudaOccupancyMaxActiveBlocksPerMultiprocessor` before launching; falls back cleanly to `v4_noncoop` or `v3b`.
 
-3. **Unroll & specialize `s_h = 24, g_h = 8, s_in in {5, 8}, g_in in {2, 4}`:**
-   - Templating the exact MLP widths lets `nvcc` fully unroll loops, eliminate dynamic indexing branches, and keep `s2_w` access coalesced inside the 32-lane cooperative warp.
+3. **Block-local `__shared__` packed weight cache (`Sp4WeightsT`, CUDA-Graph safe):**
+   - All `921` FP64 parameters of `BrauerAlg (full)` (`7.2 KB` in `Sp4WeightsT`) are loaded cooperatively across all 32 lanes **once** per midpoint step into `__shared__` memory — zero global constant-memory races and zero repeated L1/L2 pointer chasing across iterations.
 
-4. **Mixed-precision / predictor acceleration (optional, must preserve exact Noether Casimir floor):**
-   - Test a **4th-order Hermite/extrapolated initial guess** `z_next^(0)` from the previous step `(z_{t-1}, f(z_{t-1}))` to hit the same `~5e-8` Casimir floor with **`max_iters = 6–8`** instead of `12` (potentially **`1.5×–1.8×`** fewer iterations at identical accuracy and parity!).
-   - Keep `float64` mandatory for conservation rollouts; optionally add `float32` training-time fused CUDA kernel to cut `BrauerAlg (full)` training time from `50.7 s` toward `~5–10 s`.
+4. **Templated exact-width MLP & window unrolling (`v4_noncoop` and `v4_coop`):**
+   - Specializes `<USE_I4, W_SZ=4, G_IN in {2,4}, G_H=8, S_IN in {5,8}, S_H=24>` with `#pragma unroll`, exact-size register arrays (`gh1[8]`, `inv_vec[5|8]`), and modulo-free ring index wraparound (`if (idx_r >= N) idx_r -= N`).
+   - Parallelizes `sp4_gather_omega_update_v4_inline` across 4 lanes (`c in 0..3`) with `__syncwarp(MASK4)` to prevent any WAR hazard when `out_mid == z_eval`.
 
-5. **Eliminate redundant `X_a` / `X_b` recomputation via shared-memory ring halo:**
-   - Neighbor sites `a` and `a+1` share 3 of 4 outer products; caching `z` and `X_a` across a 1-block-per-batch layout (`16` warps/block) removes redundant moment formation and `gx0`/`gx1` global-memory traffic entirely.
+5. **3rd-order quadratic Lagrange midpoint predictor (`make_sp4_cuda_predictor_step`):**
+   - Computes `mid_n^(0) = (15 z_n - 10 z_{n-1} + 3 z_{n-2}) / 8` (exact on quadratics, zero extra RHS calls), skipping both the Euler and first correction stages in `sp4_alg_midpoint_v4_coop` (`use_mid_init=true`).
 
-6. **Profile before merging:**
-   - Capture `ptxas -v` register count & local-memory spill bytes on SM 8.9 (L4) and SM 8.0 (A100).
-   - Keep the hard `1e-11` all-random + nonzero `bias_weight` runtime parity gate against `autograd.grad`.
-   - Re-verify `D=64` 10k-step L4 + optional `50k` / `100k` curves and `D=32` continuity row.
+6. **Profiling & verification hooks:**
+   - `BRAUER_CUDA_PTXAS=1` enables `--ptxas-options=-v` register/spill reporting.
+   - `benchmark_sp4_cuda_kernels` and `examples/bench_sp_crown.py --cuda-kernel {auto,v3b,v4_noncoop,v4_coop} --compare-cuda-kernels` compare `v3b`, `v4_noncoop`, and `v4_coop` under identical hardware and the hard `1e-11` runtime parity gate against `autograd.grad`.
+
+## Pending Live GPU Verification
+
+Local environment is CPU-only (`PyTorch 2.16.0+cpu`), so `v4_noncoop` / `v4_coop` compilation, `ptxas -v` register counts, CUDA-Graph capture compatibility, and `ms/step` speedups over `v3b` (`0.704 / 0.587 ms/step` on L4) must be measured live on CUDA (Colab L4/A100/T4) before citing new GPU latency numbers:
+
+```bash
+pip install -q ninja
+BRAUER_CUDA_PTXAS=1 python examples/bench_sp_crown.py --profile l4 --seeds 0 --steps 1000 --compare-cuda-kernels
+```
