@@ -5,9 +5,11 @@ import torch
 
 from brauer_equivariant import (
     EquivariantLinear,
+    compile_fused_plan,
     get_device,
     triton_available,
     triton_brauer_o_2_2,
+    triton_brauer_sp_2_2,
     triton_contract_bottom_pair_ortho,
     triton_contract_bottom_pair_symp,
     triton_symplectic_gram,
@@ -86,3 +88,29 @@ def test_triton_brauer_o_2_2_matches_equivariant_linear() -> None:
         # Also verify metadata helper returns a boolean
         assert isinstance(triton_available(), bool)
         assert get_device(prefer_cuda=True).type in ("cpu", "cuda")
+
+
+def test_triton_symplectic_gram_backward_and_sp_2_2_compiler() -> None:
+    for dev in _devices():
+        torch.manual_seed(13)
+        # Forward + backward parity for fused k=1 symplectic Gram
+        x1 = torch.randn(4, 5, 6, device=dev, dtype=torch.float32, requires_grad=True)
+        x2 = x1.detach().clone().requires_grad_(True)
+        g_t = triton_symplectic_gram(x1, k=1, n=6)
+        ox = SymplecticInvariantActivation._apply_omega_tensor(x2, 1, 6)
+        g_r = torch.matmul(x2, ox.transpose(-1, -2))
+        torch.testing.assert_close(g_t, g_r, atol=1e-5, rtol=1e-5)
+        go = torch.randn_like(g_t)
+        (g_t * go).sum().backward()
+        (g_r * go).sum().backward()
+        torch.testing.assert_close(x1.grad, x2.grad, atol=1e-5, rtol=1e-5)
+
+        # Fused Sp(2m) (2,2) layer for both signed_cap modes via compile_fused_plan
+        for signed_cap in (False, True):
+            layer = EquivariantLinear(
+                "Sp", n=6, k=2, l=2, in_channels=3, out_channels=4, bias=True, signed_cap=signed_cap
+            ).to(dev)
+            x = torch.randn(5, 3, 6, 6, device=dev, dtype=torch.float32)
+            fused_fn = compile_fused_plan(layer)
+            with torch.no_grad():
+                torch.testing.assert_close(fused_fn(x), layer(x), atol=1e-5, rtol=1e-5)

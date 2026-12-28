@@ -80,8 +80,10 @@ from .layers import (
     SymplecticLinear,
 )
 from .triton_kernels import (
+    compile_fused_plan,
     triton_available,
     triton_brauer_o_2_2,
+    triton_brauer_sp_2_2,
     triton_contract_bottom_pair_ortho,
     triton_contract_bottom_pair_symp,
     triton_symplectic_gram,
@@ -159,4 +161,6 @@ __all__ = [
     "triton_contract_bottom_pair_symp",
     "triton_symplectic_gram",
     "triton_brauer_o_2_2",
+    "triton_brauer_sp_2_2",
+    "compile_fused_plan",
 ]

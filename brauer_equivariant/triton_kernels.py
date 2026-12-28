@@ -174,6 +174,106 @@ if HAS_TRITON:
             tl.store(out_base + lin, acc, mask=mask)
 
 
+    @triton.jit
+    def _symp_gram_k1_bwd_kernel(
+        x_ptr, go_ptr, gx_ptr, B, C, n, half_n, BLOCK_P: tl.constexpr
+    ):
+        # One program per (b, c1); computes gx[b, c1, :] = sum_c2 (go[b, c1, c2] - go[b, c2, c1]) * (Omega x[b, c2, :])
+        pid = tl.program_id(0)
+        b = pid // C
+        c1 = pid % C
+        out_base = gx_ptr + (b * C + c1) * n
+        for offs in range(0, half_n, BLOCK_P):
+            p = offs + tl.arange(0, BLOCK_P)
+            mask = p < half_n
+            r0 = 2 * p
+            r1 = r0 + 1
+            acc_e = tl.zeros((BLOCK_P,), dtype=tl.float32)
+            acc_o = tl.zeros((BLOCK_P,), dtype=tl.float32)
+            for c2 in range(C):
+                g12 = tl.load(go_ptr + (b * C + c1) * C + c2).to(tl.float32)
+                g21 = tl.load(go_ptr + (b * C + c2) * C + c1).to(tl.float32)
+                coef = g12 - g21
+                base2 = x_ptr + (b * C + c2) * n
+                x2_e = tl.load(base2 + r0, mask=mask, other=0.0).to(tl.float32)
+                x2_o = tl.load(base2 + r1, mask=mask, other=0.0).to(tl.float32)
+                # (Omega x2)_e = x2_o, (Omega x2)_o = -x2_e
+                acc_e += coef * x2_o
+                acc_o += coef * (-x2_e)
+            tl.store(out_base + r0, acc_e, mask=mask)
+            tl.store(out_base + r1, acc_o, mask=mask)
+
+    @triton.jit
+    def _brauer_sp_2_2_fwd_kernel(
+        x_ptr,
+        w_ptr,   # (C_out, C_in, 3) -> [d_id, d_swap, d_cap_cup]
+        tr_ptr,  # precomputed symplectic traces (B, C_in)
+        out_ptr,
+        B,
+        C_in,
+        C_out,
+        n,
+        BLOCK_IJ: tl.constexpr,
+    ):
+        # One program per (b, c_out)
+        pid = tl.program_id(0)
+        b = pid // C_out
+        co = pid % C_out
+        nn_sz = n * n
+        out_base = out_ptr + (b * C_out + co) * nn_sz
+
+        for offs in range(0, nn_sz, BLOCK_IJ):
+            lin = offs + tl.arange(0, BLOCK_IJ)
+            mask = lin < nn_sz
+            i = lin // n
+            j = lin % n
+            t_idx = j * n + i
+            # Canonical symplectic cup Omega_{i, j}: +1 if (2p, 2p+1), -1 if (2p+1, 2p), 0 else
+            is_eo = ((i % 2 == 0) & (j == i + 1)).to(tl.float32)
+            is_oe = ((j % 2 == 0) & (i == j + 1)).to(tl.float32)
+            omega_ij = is_eo - is_oe
+
+            acc = tl.zeros((BLOCK_IJ,), dtype=tl.float32)
+            for ci in range(C_in):
+                w_base = w_ptr + (co * C_in + ci) * 3
+                w0 = tl.load(w_base + 0).to(tl.float32)
+                w1 = tl.load(w_base + 1).to(tl.float32)
+                w2 = tl.load(w_base + 2).to(tl.float32)
+                x_base = x_ptr + (b * C_in + ci) * nn_sz
+                x_ij = tl.load(x_base + lin, mask=mask, other=0.0).to(tl.float32)
+                x_ji = tl.load(x_base + t_idx, mask=mask, other=0.0).to(tl.float32)
+                tr_val = tl.load(tr_ptr + b * C_in + ci).to(tl.float32)
+                acc += w0 * x_ij + w1 * x_ji + w2 * tr_val * omega_ij
+
+            tl.store(out_base + lin, acc, mask=mask)
+
+
+class _TritonSympGramK1Fn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, n: int) -> torch.Tensor:
+        b, c, _ = x.shape
+        half_n = n // 2
+        xc = x.contiguous()
+        out = torch.empty(b, c, c, device=x.device, dtype=x.dtype)
+        block_p = min(1024, triton.next_power_of_2(half_n))
+        _symp_gram_k1_fwd_kernel[(b * c * c,)](xc, out, b, c, n, half_n, BLOCK_P=block_p)
+        ctx.save_for_backward(xc)
+        ctx.n = n
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        (xc,) = ctx.saved_tensors
+        b, c, n = xc.shape
+        half_n = n // 2
+        gx = torch.empty_like(xc)
+        block_p = min(1024, triton.next_power_of_2(half_n))
+        _symp_gram_k1_bwd_kernel[(b * c,)](
+            xc, grad_out.contiguous(), gx, b, c, n, half_n, BLOCK_P=block_p
+        )
+        return gx, None
+
+
 class _TritonOrthoTraceFn(torch.autograd.Function):
     @staticmethod
     def forward(ctx, w: torch.Tensor) -> torch.Tensor:
@@ -246,8 +346,9 @@ def triton_contract_bottom_pair_symp(w: torch.Tensor, sign: float = 1.0) -> torc
 def triton_symplectic_gram(x: torch.Tensor, k: int, n: int) -> torch.Tensor:
     """Compute cross-channel symplectic Gram ``S_{..., c, c'} = <X_c, Omega^{⊗k} X_{c'}>``.
 
-    For ``k == 1`` on CUDA with Triton, executes in a single fused kernel with zero
-    allocation of ``Omega X``. Otherwise falls back cleanly to exact matrix-free PyTorch.
+    For ``k == 1`` on CUDA with Triton, executes BOTH forward and backward in single
+    fused kernels with zero allocation of ``Omega X``. Otherwise falls back cleanly to
+    exact matrix-free PyTorch.
     """
     if (
         k == 1
@@ -255,16 +356,8 @@ def triton_symplectic_gram(x: torch.Tensor, k: int, n: int) -> torch.Tensor:
         and x.is_cuda
         and x.dtype in (torch.float32, torch.float16, torch.bfloat16)
         and x.ndim == 3
-        and not x.requires_grad
     ):
-        b, c, _ = x.shape
-        half_n = n // 2
-        out = torch.empty(b, c, c, device=x.device, dtype=x.dtype)
-        block_p = min(1024, triton.next_power_of_2(half_n))
-        _symp_gram_k1_fwd_kernel[(b * c * c,)](
-            x.contiguous(), out, b, c, n, half_n, BLOCK_P=block_p
-        )
-        return out
+        return _TritonSympGramK1Fn.apply(x, int(n))
 
     ox = SymplecticInvariantActivation._apply_omega_tensor(x, k, n)
     prefix = x.shape[: x.ndim - k - 1]
@@ -327,3 +420,96 @@ def triton_brauer_o_2_2(
     if bias is not None:
         out = out + bias.view(1, c_out, 1, 1) * eye.view(1, 1, n, n)
     return out
+
+
+def triton_brauer_sp_2_2(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    *,
+    signed_cap: bool = False,
+) -> torch.Tensor:
+    """Fused ``Sp(2m)`` ``(k=2, l=2)`` Brauer linear layer combining all 3 basis diagrams.
+
+    ``weight`` has shape ``(C_out, C_in, 3)`` ordered as
+    ``[identity, transpose, symplectic cap_cup]``.
+    ``bias`` (optional) has shape ``(C_out,)`` scaling ``Omega``.
+    """
+    b, c_in, n, _ = x.shape
+    c_out = weight.shape[0]
+    cap_sign = -1.0 if signed_cap else 1.0
+    if (
+        triton_available()
+        and x.is_cuda
+        and x.dtype == torch.float32
+        and weight.dtype == torch.float32
+        and not (x.requires_grad or weight.requires_grad)
+    ):
+        tr = triton_contract_bottom_pair_symp(x, sign=cap_sign).contiguous()
+        out = torch.empty(b, c_out, n, n, device=x.device, dtype=x.dtype)
+        block_ij = min(1024, triton.next_power_of_2(n * n))
+        _brauer_sp_2_2_fwd_kernel[(b * c_out,)](
+            x.contiguous(),
+            weight.contiguous(),
+            tr,
+            out,
+            b,
+            c_in,
+            c_out,
+            n,
+            BLOCK_IJ=block_ij,
+        )
+        if bias is not None:
+            from .groups import symplectic_form
+            omega = symplectic_form(n, device=x.device, dtype=x.dtype)
+            out = out + bias.view(1, c_out, 1, 1) * omega.view(1, 1, n, n)
+        return out
+
+    from .groups import symplectic_form
+    omega = symplectic_form(n, device=x.device, dtype=x.dtype)
+    d_id = x
+    d_sw = x.transpose(-1, -2)
+    tr = _contract_bottom_pair_symp(x, -2, -1, sign=cap_sign)
+    d_cc = tr.unsqueeze(-1).unsqueeze(-1) * omega
+    out = (
+        torch.einsum("oc,bcij->boij", weight[:, :, 0], d_id)
+        + torch.einsum("oc,bcij->boij", weight[:, :, 1], d_sw)
+        + torch.einsum("oc,bcij->boij", weight[:, :, 2], d_cc)
+    )
+    if bias is not None:
+        out = out + bias.view(1, c_out, 1, 1) * omega.view(1, 1, n, n)
+    return out
+
+
+def compile_fused_plan(layer):
+    """Compact domain-specific compiler returning the fastest fused callable for ``layer``.
+
+    Automatically routes:
+    - ``O(n) (k=2, l=2)`` full basis -> ``triton_brauer_o_2_2``
+    - ``Sp(2m) (k=2, l=2)`` full basis -> ``triton_brauer_sp_2_2``
+    - Otherwise -> ``layer.forward`` (uses Algorithm 1 + auto SO(n) scheduling).
+    """
+    from .diagrams import Group
+
+    if layer.k == 2 and layer.l == 2 and layer.num_basis == 3 and layer.group in (Group.O, Group.SP):
+        target_order = (((0, 2), (1, 3)), ((0, 3), (1, 2)), ((0, 1), (2, 3)))
+        idx_map = []
+        for tb in target_order:
+            for i, d in enumerate(layer.diagrams):
+                if d.blocks == tb:
+                    idx_map.append(i)
+                    break
+        if len(idx_map) == 3:
+            is_sp = layer.group == Group.SP
+            signed_cap = layer.signed_cap
+
+            def _fused_call(x: torch.Tensor) -> torch.Tensor:
+                w = layer.weight[:, :, idx_map].contiguous()
+                b = layer.bias_weight[:, 0].contiguous() if layer.bias_weight is not None else None
+                if is_sp:
+                    return triton_brauer_sp_2_2(x, w, b, signed_cap=signed_cap)
+                return triton_brauer_o_2_2(x, w, b)
+
+            return _fused_call
+
+    return layer.forward
