@@ -63,6 +63,13 @@ def test_trainer_partial_batch_and_checkpoint_restart_parity() -> None:
     for pf, pr in zip(m_full.parameters(), m_res.parameters()):
         torch.testing.assert_close(pf, pr, atol=1e-5, rtol=1e-5)
 
+    # Verify in-place zero_grad(set_to_none=False) keeps .grad tensor storage addresses alive
+    grad_ptrs_before = [p.grad.data_ptr() for p in m_res.parameters() if p.grad is not None]
+    assert len(grad_ptrs_before) > 0
+    opt_res.zero_grad(set_to_none=False)
+    grad_ptrs_after = [p.grad.data_ptr() for p in m_res.parameters() if p.grad is not None]
+    assert grad_ptrs_before == grad_ptrs_after
+
 
 def test_neighbor_list_partial_isolation_matches_all_pairs() -> None:
     torch.manual_seed(7)
