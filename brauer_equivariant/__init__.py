@@ -71,6 +71,13 @@ from .layers import (
     SymplecticInvariantActivation,
     SymplecticLinear,
 )
+from .triton_kernels import (
+    triton_available,
+    triton_brauer_o_2_2,
+    triton_contract_bottom_pair_ortho,
+    triton_contract_bottom_pair_symp,
+    triton_symplectic_gram,
+)
 
 __all__ = [
     # Diagrams & groups
@@ -131,4 +138,10 @@ __all__ = [
     "estimate_so_cost_model",
     "benchmark_diagram",
     "get_device",
+    # Optional Triton kernels (automatic PyTorch fallback on CPU)
+    "triton_available",
+    "triton_contract_bottom_pair_ortho",
+    "triton_contract_bottom_pair_symp",
+    "triton_symplectic_gram",
+    "triton_brauer_o_2_2",
 ]
