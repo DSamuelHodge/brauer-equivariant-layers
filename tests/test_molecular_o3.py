@@ -1,0 +1,129 @@
+"""Tests for PR #14: arbitrary leading batch dims, O/Sp (2,2) closed-form fast path, and BrauerAlg O(3) MD17."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+import torch
+
+_ROOT = Path(__file__).resolve().parent.parent
+if str(_ROOT / "examples") not in sys.path:
+    sys.path.insert(0, str(_ROOT / "examples"))
+
+from bench_molecular_o3 import BrauerAlgMD17EnergyForce, BrauerPairMD17EnergyForce
+from brauer_equivariant import (
+    EquivariantLinear,
+    OrthogonalAlgebraicLayer,
+    apply_group_action,
+    sample_group_element,
+)
+
+
+@pytest.mark.parametrize("group,n,k,l,signed_cap", [
+    ("O", 3, 2, 2, False),
+    ("O", 4, 2, 2, False),
+    ("Sp", 4, 2, 2, False),
+    ("Sp", 4, 2, 2, True),
+    ("O", 3, 2, 0, False),
+    ("SO", 3, 1, 1, False),
+])
+def test_arbitrary_leading_batch_dims_match_dense(
+    group: str, n: int, k: int, l: int, signed_cap: bool
+) -> None:
+    torch.manual_seed(7)
+    lin_a = EquivariantLinear(
+        group, n=n, k=k, l=l, in_channels=3, out_channels=4,
+        bias=True, backend="algorithm1", signed_cap=signed_cap,
+    ).double()
+    lin_d = EquivariantLinear(
+        group, n=n, k=k, l=l, in_channels=3, out_channels=4,
+        bias=True, backend="dense", signed_cap=signed_cap,
+    ).double()
+    with torch.no_grad():
+        lin_d.weight.copy_(lin_a.weight)
+        if lin_a.bias_weight is not None:
+            lin_a.bias_weight.normal_(0.0, 0.3)
+            lin_d.bias_weight.copy_(lin_a.bias_weight)
+
+    if k == 2 and l == 2 and group in ("O", "Sp"):
+        assert lin_a._fast_22_mode == group
+
+    # Test 0, 1, 2, and 3 leading batch dims (e.g. (B, N, C, n, ..., n))
+    for prefix in ((), (5,), (2, 9), (2, 3, 4)):
+        x = torch.randn(*prefix, 3, *((n,) * k), dtype=torch.float64, requires_grad=True)
+        xa = x
+        xd = x.detach().clone().requires_grad_(True)
+        ya = lin_a(xa)
+        yd = lin_d(xd)
+        torch.testing.assert_close(ya, yd, atol=1e-12, rtol=1e-12)
+
+        # Verify higher-order autograd (create_graph=True) matches dense identically
+        loss_a = (ya * ya).sum()
+        loss_d = (yd * yd).sum()
+        ga = torch.autograd.grad(loss_a, xa, create_graph=True)[0]
+        gd = torch.autograd.grad(loss_d, xd, create_graph=True)[0]
+        torch.testing.assert_close(ga, gd, atol=1e-11, rtol=1e-11)
+        (ga * xa).sum().backward()
+        (gd * xd).sum().backward()
+        torch.testing.assert_close(lin_a.weight.grad, lin_d.weight.grad, atol=1e-11, rtol=1e-11)
+
+
+def test_orthogonal_algebraic_layer_arbitrary_prefix_equivariance() -> None:
+    torch.manual_seed(11)
+    layer = OrthogonalAlgebraicLayer(n=3, in_channels=4, out_channels=4, max_trace_order=3, residual=True).double()
+    assert layer.linear._fast_22_mode == "O"
+    x = torch.randn(2, 9, 4, 3, 3, dtype=torch.float64)
+    gen = torch.Generator().manual_seed(19)
+    g = sample_group_element("O", 3, generator=gen, dtype=torch.float64)
+    gx = apply_group_action(g, x, k=2)
+    torch.testing.assert_close(layer(gx), apply_group_action(g, layer(x), k=2), atol=1e-12, rtol=1e-12)
+
+
+@pytest.mark.parametrize("n_hops,readout,chiral", [
+    (1, "node", False),
+    (1, "edge", False),
+    (2, "edge", False),
+    (1, "edge", True),
+])
+def test_brauer_alg_md17_equivariance_and_chirality(n_hops: int, readout: str, chiral: bool) -> None:
+    torch.manual_seed(29)
+    z_types = torch.tensor([6, 6, 8, 1, 1, 1, 1, 1, 1], dtype=torch.long)
+    model = BrauerAlgMD17EnergyForce(
+        z_types, c_s=8, c_v=4, c_m=3, n_hops=n_hops, readout=readout, chiral=chiral, hidden=16
+    ).double()
+    R = torch.randn(2, 9, 3, dtype=torch.float64) * 0.8
+    R = R - R.mean(dim=1, keepdim=True)
+
+    # Proper SO(3) rotation: MUST be strictly invariant/equivariant in ALL modes
+    gen = torch.Generator().manual_seed(91)
+    g_so = sample_group_element("SO", 3, generator=gen, dtype=torch.float64)
+    E0, F0 = model(R, create_graph=False)
+    E_so, F_so = model(torch.einsum("ij,bnj->bni", g_so, R), create_graph=False)
+    torch.testing.assert_close(E_so, E0, atol=1e-11, rtol=1e-11)
+    torch.testing.assert_close(F_so, torch.einsum("ij,bnj->bni", g_so, F0), atol=1e-11, rtol=1e-11)
+
+    # Reflection (det = -1): O(3) mode stays invariant; chiral SO(3) mode distinguishes enantiomers!
+    ref = torch.diag(torch.tensor([-1.0, 1.0, 1.0], dtype=torch.float64))
+    E_ref, _ = model(torch.einsum("ij,bnj->bni", ref, R), create_graph=False)
+    if not chiral:
+        torch.testing.assert_close(E_ref, E0, atol=1e-11, rtol=1e-11)
+    else:
+        assert (E_ref - E0).abs().max().item() > 1e-6, "Chiral SO(3) model failed to distinguish mirror image!"
+
+    # Verify create_graph=True force training loss backpropagates finite gradients
+    E_tr, F_tr = model(R, create_graph=True)
+    loss = E_tr.pow(2).mean() + F_tr.pow(2).mean()
+    loss.backward()
+    assert all(p.grad is None or torch.isfinite(p.grad).all() for p in model.parameters())
+
+
+def test_brauer_pair_baseline_runs_with_multi_prefix() -> None:
+    torch.manual_seed(3)
+    z_types = torch.tensor([6, 6, 8, 1, 1, 1, 1, 1, 1], dtype=torch.long)
+    m = BrauerPairMD17EnergyForce(z_types, hidden=16).double()
+    R = torch.randn(2, 9, 3, dtype=torch.float64)
+    E, F = m(R, create_graph=True)
+    assert E.shape == (2,) and F.shape == (2, 9, 3)
+    (E.pow(2).mean() + F.pow(2).mean()).backward()
