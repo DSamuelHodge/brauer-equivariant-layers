@@ -10,6 +10,7 @@ from brauer_equivariant import (
     PartitionDiagram,
     SpecialOrthogonalLinear,
     SymmetricLinear,
+    SymplecticChannelMixingActivation,
     SymplecticInvariantActivation,
     SymplecticLinear,
     apply_group_action,
@@ -189,3 +190,74 @@ def test_symplectic_activation_not_orthogonal_equivariant_and_gradcheck() -> Non
     x_small = torch.randn(2, 2, 2, dtype=torch.float64, requires_grad=True)
     act_small = SymplecticInvariantActivation(k=1, channels=2, n=2, use_full_gram=True).double()
     assert torch.autograd.gradcheck(act_small, (x_small,), eps=1e-6, atol=1e-4)
+
+
+@pytest.mark.parametrize("n,k,c_in,c_out", [(2, 1, 2, 2), (4, 1, 3, 4), (4, 2, 2, 2), (2, 3, 2, 3)])
+def test_symplectic_channel_mixing_equivariance_and_gradcheck(
+    n: int, k: int, c_in: int, c_out: int
+) -> None:
+    torch.manual_seed(321)
+    act = SymplecticChannelMixingActivation(
+        k=k, in_channels=c_in, n=n, out_channels=c_out
+    ).double()
+    gen = torch.Generator().manual_seed(654)
+    x = torch.randn(3, c_in, *((n,) * k), generator=gen, dtype=torch.float64)
+    g = sample_group_element("Sp", n, generator=gen, dtype=torch.float64)
+
+    lhs = act(apply_group_action(g, x, k))
+    rhs = apply_group_action(g, act(x), k)
+    torch.testing.assert_close(lhs, rhs, atol=1e-10, rtol=1e-10)
+
+    # Unbatched parity
+    torch.testing.assert_close(
+        act(apply_group_action(g, x[0], k)),
+        apply_group_action(g, act(x[0]), k),
+        atol=1e-10,
+        rtol=1e-10,
+    )
+
+    # Genuine nonlinearity
+    assert (act(2.0 * x) - 2.0 * act(x)).abs().max() > 1e-3
+
+    # Not O(n)-equivariant for even n=4
+    if n == 4 and k == 1:
+        g_o = sample_group_element("O", 4, generator=gen, dtype=torch.float64)
+        diff = (act(apply_group_action(g_o, x, k)) - apply_group_action(g_o, act(x), k)).abs().max()
+        assert diff > 1e-2
+
+    if n == 2 and k == 1 and c_in == 2 and c_out == 2:
+        x_gc = torch.randn(2, 2, 2, dtype=torch.float64, requires_grad=True)
+        assert torch.autograd.gradcheck(act, (x_gc,), eps=1e-6, atol=1e-4)
+
+
+def test_symplectic_ray_invariance_counterexample_and_c1_rigidity() -> None:
+    """Verify Prop. 3b: unmixed Gram gating preserves channel rays; channel mixing breaks them."""
+    torch.manual_seed(11)
+    # Two linearly independent vectors in R^2 with non-zero symplectic pairing
+    x = torch.tensor([[[1.0, 0.0], [0.0, 1.0]]], dtype=torch.float64)  # (1, 2, 2)
+
+    # Unmixed SymplecticInvariantActivation maps channel 0 strictly into span(x_0) = span(e_0)
+    gate_act = SymplecticInvariantActivation(k=1, channels=2, n=2, use_full_gram=True).double()
+    y_gate = gate_act(x)
+    assert abs(y_gate[0, 0, 1].item()) == 0.0
+
+    # Target map f(x_1, x_2) = (sin(x_1^T Omega x_2) * x_2, 0) lies outside span(x_1)
+    omega = symplectic_form(2, dtype=torch.float64)
+    s12 = (x[0, 0] @ omega @ x[0, 1]).item()
+    assert abs(torch.sin(torch.tensor(s12)).item() * x[0, 1, 1].item()) > 0.5
+
+    # Channel-mixing activation DOES produce a non-zero component along x_2 in channel 0
+    mix_act = SymplecticChannelMixingActivation(k=1, in_channels=2, n=2, out_channels=2).double()
+    y_mix = mix_act(x)
+    assert abs(y_mix[0, 0, 1].item()) > 1e-4
+
+    # Single-channel odd k=1 rigidity: S_{0,0} = 0 identically -> output = const * input
+    mix_c1 = SymplecticChannelMixingActivation(k=1, in_channels=1, n=4, out_channels=1).double()
+    v1 = torch.randn(1, 1, 4, dtype=torch.float64)
+    v2 = torch.randn(1, 1, 4, dtype=torch.float64)
+    y1 = mix_c1(v1)
+    y2 = mix_c1(v2)
+    r1 = (y1 * v1).sum() / (v1 * v1).sum()
+    r2 = (y2 * v2).sum() / (v2 * v2).sum()
+    torch.testing.assert_close(y1, r1 * v1, atol=1e-12, rtol=1e-12)
+    torch.testing.assert_close(r1, r2, atol=1e-12, rtol=1e-12)
