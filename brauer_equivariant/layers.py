@@ -450,6 +450,100 @@ class SymplecticInvariantActivation(nn.Module):
         return x * gate.reshape(*prefix, c, *((1,) * self.k))
 
 
+class SymplecticChannelMixingActivation(nn.Module):
+    """Weyl-FFT-inspired Sp(n)-equivariant channel-mixing activation.
+
+    Unmixed per-channel Gram gating (``SymplecticInvariantActivation``) preserves the
+    1D ray ``span(X_c)`` for every channel ``c`` individually and is therefore strictly
+    incomplete for ``C >= 2`` (it cannot represent e.g. ``(sin(X_1^T Omega X_2) X_2, 0)``).
+
+    By Weyl's First Fundamental Theorem for ``Sp(2m)``, every polynomial
+    ``Sp(2m)``-equivariant map ``(R^{2m})^C -> (R^{2m})^{C'}`` has the form
+
+        Phi_j(X) = sum_{i=1}^C p_{ji}(S(X)) X_i,   S_{ab} = <X_a, Omega^{⊗k} X_b>.
+
+    This layer realizes that exact generating form smoothly via
+
+        Phi_j(X) = sum_{i=1}^C Gamma_{ji}(asinh(S(X))) X_i,
+
+    where ``Gamma`` is a small MLP initialized near ``I`` (when ``C_out == C_in``) so
+    residual gradients flow cleanly from step 0. It is strictly ``Sp(n)``-equivariant
+    for all even ``n = 2m``, all orders ``k >= 1``, and all channel counts.
+    """
+
+    def __init__(
+        self,
+        k: int,
+        in_channels: int,
+        n: int,
+        out_channels: int | None = None,
+        hidden_dim: int | None = None,
+        residual: bool = True,
+        mix_scale: float = 1.0,
+    ) -> None:
+        super().__init__()
+        if n < 2 or n % 2 != 0:
+            raise ValueError(f"Sp(n) requires even n >= 2, got n={n}.")
+        self.k = int(k)
+        self.in_channels = int(in_channels)
+        self.out_channels = int(in_channels if out_channels is None else out_channels)
+        self.n = int(n)
+        self.residual = bool(residual and self.in_channels == self.out_channels)
+        self.mix_scale = float(mix_scale)
+
+        if self.k == 0:
+            self.bias = nn.Parameter(torch.zeros(self.out_channels))
+            self.mix_net: nn.Module | None = None
+            self.lin0: nn.Linear | None = (
+                nn.Linear(self.in_channels, self.out_channels)
+                if self.in_channels != self.out_channels
+                else None
+            )
+        else:
+            in_feat = self.in_channels * self.in_channels
+            out_feat = self.out_channels * self.in_channels
+            # Compact bottleneck MLP keeps parameter count modest even for C >= 8
+            h = hidden_dim if hidden_dim is not None else max(8, min(16, 2 * self.in_channels))
+            fc1 = nn.Linear(in_feat, h)
+            fc2 = nn.Linear(h, out_feat)
+            nn.init.normal_(fc1.weight, mean=0.0, std=0.2 / math.sqrt(max(1, in_feat)))
+            nn.init.zeros_(fc1.bias)
+            nn.init.normal_(fc2.weight, mean=0.0, std=0.1 / math.sqrt(max(1, h)))
+            nn.init.zeros_(fc2.bias)
+            self.mix_net = nn.Sequential(fc1, nn.SiLU(), fc2)
+            self.lin0 = None
+            self.register_buffer(
+                "eye_mix",
+                torch.eye(self.out_channels, self.in_channels),
+                persistent=False,
+            )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.k == 0:
+            y = self.lin0(x) if self.lin0 is not None else x
+            b_shape = (1,) * (y.ndim - 1) + (self.out_channels,)
+            return torch.nn.functional.silu(y + self.bias.view(b_shape))
+
+        ox = SymplecticInvariantActivation._apply_omega_tensor(x, self.k, self.n)
+        prefix = x.shape[: x.ndim - self.k - 1]
+        c_in = self.in_channels
+        c_out = self.out_channels
+        x_flat = x.reshape(*prefix, c_in, -1)
+        ox_flat = ox.reshape(*prefix, c_in, -1)
+        gram = torch.matmul(x_flat, ox_flat.transpose(-1, -2))
+        inv = torch.asinh(gram).reshape(*prefix, c_in * c_in)
+
+        assert self.mix_net is not None
+        # Smoothly bounded deviation prevents RK4 / deep-layer blow-up while breaking ray invariance
+        raw = self.mix_net(inv).reshape(*prefix, c_out, c_in)
+        gamma = (self.mix_scale / math.sqrt(c_in)) * torch.tanh(raw)
+        if self.residual:
+            gamma = gamma + self.eye_mix.to(dtype=gamma.dtype, device=gamma.device)
+
+        mixed = torch.matmul(gamma, x_flat)
+        return mixed.reshape(*prefix, c_out, *((self.n,) * self.k))
+
+
 class EquivariantMLP(nn.Module):
     """Simple multi-layer G-equivariant neural network over tensor power orders."""
 
@@ -461,6 +555,7 @@ class EquivariantMLP(nn.Module):
         channels: list[int],
         bias: bool = True,
         backend: Literal["algorithm1", "dense"] = "algorithm1",
+        sp_activation: Literal["gram_gate", "channel_mix"] = "gram_gate",
     ) -> None:
         super().__init__()
         if len(orders) != len(channels) or len(orders) < 2:
@@ -490,6 +585,12 @@ class EquivariantMLP(nn.Module):
                 elif self.group == Group.SP:
                     if l_out == 0:
                         layers.append(nn.SiLU())
+                    elif sp_activation == "channel_mix":
+                        layers.append(
+                            SymplecticChannelMixingActivation(
+                                k=l_out, in_channels=c_out, n=n, out_channels=c_out
+                            )
+                        )
                     else:
                         layers.append(
                             SymplecticInvariantActivation(
