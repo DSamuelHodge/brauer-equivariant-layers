@@ -158,6 +158,28 @@ timings = benchmark_diagram("SO", d, n=3, batch_size=16)
 
 ---
 
+## Brauer Molecular Benchmark v1 & `CUDAGraphForceTrainer`
+
+The frozen, reproducibility-focused molecular benchmark release lives in [`benchmarks/molecular_v1/`](benchmarks/molecular_v1/):
+
+- **Recommended default for smooth, low-variance force training:** `BrauerAlgMD17EnergyForce(..., readout="undirected_edge", cutoff_type="polynomial", edge_asinh=True)` ($C^2$ quintic cutoff envelope + `asinh` edge compression). In the 36-run Stage 3 `2 × 2` ablation (`TECHNICAL_NOTE.md` §6.12), `edge_asinh=True` lowered both force-MAE seed variance and tail gradient norm in **5 of 6** `(molecule, cutoff)` pairs; task-specific tuning of `cutoff_type` and `edge_asinh` remains appropriate.
+- **Architectural guarantees vs numerically verified properties:** Exact-arithmetic properties that follow from the construction ($SO(3)$/$O(3)$ equivariance, $T(3)$ translation invariance, same-species $S_N$ equivariance, conservative forces $F = -\nabla_R E \implies \sum F_i = 0, \sum r_i \times F_i = 0$, and $C^2$ quintic cutoff regularity) are strictly distinguished from numerically verified properties (IEEE-754 `float64` parity, tolerances, neighbor-list agreement, and CUDA Graph determinism). See [`benchmarks/molecular_v1/METHODOLOGY.md`](benchmarks/molecular_v1/METHODOLOGY.md).
+- **`CUDAGraphForceTrainer` (`examples/bench_stage3_validation.py`):** Captures `create_graph=True` conservative force training inside `torch.cuda.CUDAGraph` with automatic **dynamic-shape recapture**, exact **final partial-batch eager fallback** (zero dropped samples or padding bias), and standard **checkpoint/restart** (`state_dict()` / `load_state_dict()`), verified in `tests/test_stage3_validation.py`.
+  > **Execution constraint:** Always call `opt.zero_grad(set_to_none=False)` after CUDA Graph capture. Calling `zero_grad(set_to_none=True)` releases the `.grad` tensor storage whose memory addresses are baked into the captured replay kernels. This invariant is enforced permanently by `tests/test_stage3_validation.py::test_trainer_partial_batch_and_checkpoint_restart_parity`.
+
+```bash
+# 1. Fast CPU mathematical invariant & gradient-parity audit (no dataset download)
+python benchmarks/molecular_v1/run_benchmark.py --invariants-only
+
+# 2. Full frozen 4-molecule, 3-seed benchmark + per-seed predictions (CUDA recommended)
+python benchmarks/molecular_v1/run_benchmark.py --save-predictions
+
+# 3. Regenerate exact Markdown tables from JSON results
+python benchmarks/molecular_v1/render_tables.py --results-dir benchmarks/molecular_v1/results --out benchmarks/molecular_v1/results/TABLES.md
+```
+
+---
+
 ## Use Cases
 
 - **Geometric & physical modeling ($O(n)$, $SO(n)$):** Equivariant maps over vector fields, inertia/stress/elasticity tensors, moments, and higher-order tensor representations in physics, robotics, and 3D chemistry—including parity-sensitive operations like cross products and pseudoscalars ($SO(n)$ via Levi-Civita $\chi$).
@@ -215,7 +237,7 @@ Locally, install with `pip install -e ".[notebook]"` for matplotlib plots (and `
 
 **Reproducing the crown `Sp(2m)` results:** All headline tables in `TECHNICAL_NOTE.md` reproduce directly via `python examples/bench_sp_crown.py` (64D Moment-Lattice crown, `--include-ablations` for all 11 models), `python examples/bench_long_horizon_sp.py`, `python examples/bench_e3nn_comparison.py`, and `python examples/audit_precision_and_cost.py` (or their corresponding Colab GPU notebooks linked above). *(Note: Colab badges point to `main`; if a repo is private, authorize GitHub with "Include private repos" in Colab.)*
 
-The test suite (**202 tests**, including 1-to-1 errata tests in `tests/test_errata.py`, fusion/pruning/lazy-Gram tests in `tests/test_fusion_and_pruning.py`, `BrauerSympGNN` + implicit midpoint tests in `tests/test_hybrids.py`, 64D moment-lattice & `1e-11` fast-grad parity tests in `tests/test_sp_crown.py`, multi-prefix & `BrauerAlg O(3)`/`SO(3)` molecular tests in `tests/test_molecular_o3.py`, secondary benchmark exactness tests in `tests/test_secondary_benchmarks.py`, and CUDA Triton parity verified live on Tesla T4: `51/51`, plus fused FP64 CUDA `v3b` verified live on NVIDIA L4: `3.11e-14` / `9.77e-15` parity, `0.587–0.704 ms/step`) verifies:
+The test suite (**235 tests**, including 1-to-1 errata tests in `tests/test_errata.py`, fusion/pruning/lazy-Gram tests in `tests/test_fusion_and_pruning.py`, `BrauerSympGNN` + implicit midpoint tests in `tests/test_hybrids.py`, 64D moment-lattice & `1e-11` fast-grad parity tests in `tests/test_sp_crown.py`, multi-prefix & `BrauerAlg O(3)`/`SO(3)` molecular tests in `tests/test_molecular_o3.py`, CUDA Graph `.grad`-lifetime/partial-batch/restart tests in `tests/test_stage3_validation.py`, Benchmark v1 schema & table-renderer tests in `tests/test_benchmark_v1_repro.py`, secondary benchmark exactness tests in `tests/test_secondary_benchmarks.py`, and CUDA Triton parity verified live on Tesla T4: `51/51`, plus fused FP64 CUDA `v3b` verified live on NVIDIA L4: `3.11e-14` / `9.77e-15` parity, `0.587–0.704 ms/step`) verifies:
 - Diagram enumeration counts (double factorials, Bell/Stirling numbers, $(l+k)\backslash n$) and planarity.
 - All 4 worked examples from Appendices D & E down to exact cycle notation and $\le 3 \times 10^{-16}$ error.
 - Exhaustive dense-matrix parity across 30 `(group, n, k, l)` configurations (including edge cases $k=0, l=0, n=1, s=0, s=n$).
@@ -238,7 +260,7 @@ brauer-equivariant-layers/
 │   ├── layers.py        # EquivariantLinear, O/Sp/SO/S_n subclasses, SymplecticInvariantActivation, SymplecticChannelMixingActivation, EquivariantMLP
 │   ├── triton_kernels.py # Optional fused Triton kernels (automatic PyTorch CPU fallback)
 │   └── benchmarks.py    # Exact FLOPs, SOCostModel (bytes+launches) & wall-clock benchmarks
-├── tests/               # 202 pytest checks (incl. test_errata.py, test_sp_crown.py, test_molecular_o3.py & test_triton_fallback.py)
+├── tests/               # 235 pytest checks (incl. test_errata.py, test_sp_crown.py, test_molecular_o3.py, test_stage3_validation.py & test_benchmark_v1_repro.py)
 ├── examples/
 │   ├── demo_and_benchmark.py
 │   ├── train_comparison.py
@@ -248,6 +270,8 @@ brauer-equivariant-layers/
 │   ├── symplectic_comparison.py  # vs LA-SympNet, G-SympNet, SympGNN, Plain HNN
 │   ├── bench_e3nn_comparison.py  # vs real e3nn (MD17 Ethanol DFT + break-even sweep)
 │   ├── bench_molecular_o3.py     # BrauerAlg O(3)/SO(3) vs compact & 2L gated e3nn on MD17
+│   ├── bench_stage2.py           # Stage 2 parity, memory, CUDA Graph & asinh diagnostics
+│   ├── bench_stage3_validation.py # CUDAGraphForceTrainer & Stage 3 multi-molecule validation
 │   ├── bench_long_horizon_sp.py  # 2,000-step Sp(2m) chain benchmark suite
 │   ├── bench_sp_crown.py         # 64D Sp(4) Williamson Moment-Lattice crown suite (10k-100k steps)
 │   ├── baselines/sp4_alg_fast.py # Zero-autograd analytic RHS (BrauerAlg & BrauerPair)
@@ -255,6 +279,8 @@ brauer-equivariant-layers/
 │   ├── bench_high_order_cartesian.py # Degree-4 O(n) polynomial invariants & rank-4 scaling
 │   ├── bench_sn_beyond_1wl.py    # 1-WL-blind regular graphs & ER subgraph counting
 │   └── baselines/symplectic.py
+├── benchmarks/
+│   └── molecular_v1/             # Frozen Brauer Molecular Benchmark v1 (config, methodology, runner, renderer)
 ├── notebooks/
 │   ├── benchmarks.ipynb          # Interactive CPU/CUDA benchmark notebook with plots
 │   ├── training_comparison.ipynb # One-click Colab training vs Plain MLP notebook

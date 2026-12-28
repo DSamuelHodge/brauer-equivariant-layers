@@ -593,6 +593,15 @@ Following the merge of PRs #16–#18 (`a0441ac`), Stage 3 (`examples/bench_stage
 
 *Key takeaway (3 molecules × 4 configs × 3 seeds = 36 runs):* `edge_asinh=True` reduces force-MAE seed variance and tail gradient norm in **5 of 6** `(molecule, cutoff)` pairs (e.g., Salicylic `cos`: `±0.182` vs `±0.471`, `‖g‖` `101.0` vs `152.7`; Uracil `poly`: `±0.366` vs `±0.458`, `‖g‖` `111.0` vs `121.8`), while `poly C² + asinh=True` delivers the lowest tail gradient norm on both Uracil (`111.0`) and Salicylic (`92.0`) and wins on Ethanol (`120 ep`, §6.11) and Aspirin (`60 ep`, above). However, no single corner dominates mean error on *every* molecule (`cos, asinh=True` edges `poly` on Salicylic forces `3.289` vs `3.544`), confirming that both `cutoff_type` and `edge_asinh` belong as explicit architectural choices.
 
+### 6.13 Brauer Molecular Benchmark v1 (Frozen Release & Guarantee Discipline)
+
+To freeze the Stage 3 protocol without adding further optimization features, [`benchmarks/molecular_v1/`](benchmarks/molecular_v1/) packages **Brauer Molecular Benchmark v1** (`config.json`, `METHODOLOGY.md`, `run_benchmark.py`, and `render_tables.py`):
+
+- **Frozen configuration:** Exact MD17 URLs, deterministic split (`n_train=1000`, `n_test=200`, `split_seed=2026`), preprocessing (per-frame COM subtraction, train-split energy standardization, force scaling by train `e_std`), training schedule (`60 ep`, `bs=64` with exact `15×64 + 1×40` partial-batch eager fallback, `Adam`, `CosineAnnealingLR(T_max=60)`, `force_weight=10.0`, `grad_clip=10.0`, `seeds=(0,1,2)`, test rotation seed `77`), and explicit `float64` verification tolerances.
+- **Recommended default:** `readout="undirected_edge"`, `cutoff_type="polynomial"` ($C^2$ quintic), and `edge_asinh=True` for smooth, low-variance force training, while explicitly preserving task-specific tuning of `cutoff_type` and `edge_asinh`.
+- **`CUDAGraphForceTrainer` execution constraint:** Always invoke `opt.zero_grad(set_to_none=False)` after graph capture to preserve `.grad` buffer storage addresses baked into replay kernels (enforced permanently by `tests/test_stage3_validation.py::test_trainer_partial_batch_and_checkpoint_restart_parity`).
+- **Architectural guarantees vs numerically verified properties:** Exact-arithmetic properties implied by the construction ($SO(3)$/$O(3)$, $T(3)$, same-species $S_N$, conservative forces $F = -\nabla_R E$ with vanishing net force/torque, and $C^2$ cutoff regularity) are strictly separated from numerically verified checks (IEEE-754 `float64` parity, neighbor-list equivalence, and CUDA Graph determinism). Clean-checkout invariant verification is recorded in `benchmarks/molecular_v1/results/invariants_and_parity_cpu.json`; per-seed GPU prediction archives (`results/predictions/*.npz`) and metric JSONs are produced directly by `run_benchmark.py --save-predictions` on a CUDA host.
+
 ---
 
 ## 7. When to Use Brauer Layers vs Irrep (`e3nn`) and Symplectic (`SympNet`) Methods

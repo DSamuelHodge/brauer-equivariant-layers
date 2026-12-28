@@ -1,0 +1,146 @@
+{
+  "environment": {
+    "timestamp_utc": "2026-12-28T19:09:34.893547+00:00",
+    "git": {
+      "commit": "04aa19d02f44ba96c02f0c7d77598d72b8d7b990",
+      "short_commit": "04aa19d",
+      "branch": "release/brauer-molecular-benchmark-v1",
+      "dirty": true
+    },
+    "platform": "Windows-11-10.0.26300-SP0",
+    "processor": "AMD64 Family 23 Model 96 Stepping 1, AuthenticAMD",
+    "python": "3.12.10",
+    "torch": "2.16.0+cpu",
+    "numpy": "2.5.5",
+    "has_e3nn": false,
+    "e3nn_version": null,
+    "device": "cpu",
+    "cuda_available": false,
+    "cuda_version": null,
+    "cudnn_version": null,
+    "gpu": null
+  },
+  "config_sha256": "5555b841673530542aaa6ef1d0eb668c266fd21c5590c78fef2da5b9b90d3ee3",
+  "report": {
+    "dtype": "float64",
+    "device": "cpu",
+    "tolerances": {
+      "ref_parity_energy_atol": 1e-12,
+      "ref_parity_force_atol": 1e-12,
+      "ref_parity_param_grad_atol": 1e-11,
+      "so3_o3_energy_atol": 1e-12,
+      "so3_o3_force_atol": 1e-12,
+      "translation_energy_atol": 1e-12,
+      "translation_force_atol": 1e-12,
+      "permutation_energy_atol": 1e-12,
+      "permutation_force_atol": 1e-12,
+      "total_force_conservation_atol": 1e-12,
+      "total_torque_conservation_atol": 1e-12,
+      "central_fd_force_atol": 1e-07,
+      "central_fd_eps": 1e-06,
+      "chiral_reflection_min_energy_diff": 1e-06
+    },
+    "architectural_guarantees": [
+      "SO(3) rotational equivariance (O(3) when chiral=False) from Brauer tensor contractions",
+      "T(3) translation invariance from relative displacement vectors r_ij = R_j - R_i",
+      "Same-species S_N permutation equivariance from symmetric aggregation over atoms/pairs",
+      "Conservative force field F = -dE/dR yielding sum(F_i) = 0 and sum(r_i x F_i) = 0"
+    ],
+    "note_on_distinction": "Architectural guarantees hold in exact arithmetic under the stated construction assumptions. The entries below record numerically verified properties in IEEE-754 float64 against explicit tolerances.",
+    "variants": {
+      "1h-edge (cos, asinh)": {
+        "invariants": {
+          "so3_e": 0.0,
+          "so3_f": 1.1102230246251565e-16,
+          "o3_e": 0.0,
+          "o3_f": 1.1102230246251565e-16,
+          "expect_chiral": false,
+          "t3_e": 8.881784197001252e-16,
+          "t3_f": 7.216449660063518e-16,
+          "sn_e": 8.881784197001252e-16,
+          "sn_f": 1.1102230246251565e-16,
+          "sum_f": 1.1102230246251565e-16,
+          "sum_tau": 7.28583859910259e-17,
+          "central_fd_f": 1.2857349629413761e-09,
+          "passed": true
+        },
+        "parity_vs_reference": {
+          "energy_err": 1.7763568394002505e-15,
+          "force_err": 1.1102230246251565e-16,
+          "param_grad_err": 1.4210854715202004e-14,
+          "passed": true
+        }
+      },
+      "1h-undir (poly C2, asinh) [default]": {
+        "invariants": {
+          "so3_e": 1.7763568394002505e-15,
+          "so3_f": 2.7755575615628914e-16,
+          "o3_e": 1.7763568394002505e-15,
+          "o3_f": 2.7755575615628914e-16,
+          "expect_chiral": false,
+          "t3_e": 1.7763568394002505e-15,
+          "t3_f": 4.440892098500626e-16,
+          "sn_e": 1.7763568394002505e-15,
+          "sn_f": 9.71445146547012e-17,
+          "sum_f": 1.1102230246251565e-16,
+          "sum_tau": 1.8041124150158794e-16,
+          "central_fd_f": 6.651815209757217e-10,
+          "passed": true
+        },
+        "parity_vs_reference": {
+          "energy_err": 0.0,
+          "force_err": 1.6653345369377348e-16,
+          "param_grad_err": 5.684341886080802e-14,
+          "passed": true
+        }
+      },
+      "1h-undir (nl, poly C2, asinh)": {
+        "invariants": {
+          "so3_e": 1.7763568394002505e-15,
+          "so3_f": 1.6653345369377348e-16,
+          "o3_e": 1.7763568394002505e-15,
+          "o3_f": 1.6653345369377348e-16,
+          "expect_chiral": false,
+          "t3_e": 0.0,
+          "t3_f": 4.440892098500626e-16,
+          "sn_e": 4.440892098500626e-16,
+          "sn_f": 1.1102230246251565e-16,
+          "sum_f": 1.1102230246251565e-16,
+          "sum_tau": 1.5265566588595902e-16,
+          "central_fd_f": 1.1891563324317733e-09,
+          "passed": true
+        },
+        "parity_vs_reference": {
+          "energy_err": 1.7763568394002505e-15,
+          "force_err": 2.220446049250313e-16,
+          "param_grad_err": 4.263256414560601e-14,
+          "passed": true
+        }
+      },
+      "1h-undir (nl, poly C2, chiral)": {
+        "invariants": {
+          "so3_e": 1.3322676295501878e-15,
+          "so3_f": 1.1102230246251565e-16,
+          "o3_e": 2.5151790703503707e-06,
+          "o3_f": 8.840329310297323e-06,
+          "expect_chiral": true,
+          "t3_e": 4.440892098500626e-16,
+          "t3_f": 3.608224830031759e-16,
+          "sn_e": 4.440892098500626e-16,
+          "sn_f": 1.1102230246251565e-16,
+          "sum_f": 8.326672684688674e-17,
+          "sum_tau": 6.418476861114186e-17,
+          "central_fd_f": 3.574914253512418e-10,
+          "passed": true
+        },
+        "parity_vs_reference": {
+          "energy_err": 8.881784197001252e-16,
+          "force_err": 4.163336342344337e-17,
+          "param_grad_err": 2.1316282072803006e-14,
+          "passed": true
+        }
+      }
+    },
+    "all_passed": true
+  }
+}
