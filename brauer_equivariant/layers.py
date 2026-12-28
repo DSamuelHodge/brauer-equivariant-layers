@@ -79,6 +79,19 @@ class EquivariantLinear(nn.Module):
         self.diagrams: list[PartitionDiagram] = diagrams
         self.num_basis = len(self.diagrams)
 
+        # Detect canonical 0-indexed (2,2) full 3-diagram basis for closed-form fast path
+        self._fast_22_mode: str | None = None
+        if (
+            self.k == 2
+            and self.l == 2
+            and self.num_basis == 3
+            and self.group in (Group.O, Group.SP)
+            and self.diagrams[0].blocks == ((0, 1), (2, 3))
+            and self.diagrams[1].blocks == ((0, 2), (1, 3))
+            and self.diagrams[2].blocks == ((0, 3), (1, 2))
+        ):
+            self._fast_22_mode = "O" if self.group == Group.O else "Sp"
+
         # Pre-compile Algorithm 1 plans (independent of batch/channel dims)
         self._plans: list[CompiledDiagramPlan] = [
             compile_diagram_plan(
@@ -139,9 +152,53 @@ class EquivariantLinear(nn.Module):
         if self.bias_weight is not None:
             nn.init.zeros_(self.bias_weight)
 
+    def _cached_form_22(self, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+        key = (device, dtype)
+        cache = self.__dict__.setdefault("_form_22_cache", {})
+        mat = cache.get(key)
+        if mat is None:
+            if self._fast_22_mode == "O":
+                mat = torch.eye(self.n, device=device, dtype=dtype)
+            else:
+                from .groups import symplectic_form
+
+                mat = symplectic_form(self.n, device=device, dtype=dtype)
+            cache[key] = mat
+        return mat
+
+    def _forward_fast_22(self, x: torch.Tensor) -> torch.Tensor:
+        """Exact closed-form O(n)/Sp(2m) (2,2) Brauer linear map via 2D BLAS ``F.linear``.
+
+        Supports arbitrary leading batch dims ``(*prefix, C_in, n, n)``, full autograd
+        (including ``create_graph=True``), ``signed_cap``, and ``torch.compile`` with
+        zero diagram-plan loops and zero broadcasted ``bmm`` overhead.
+        """
+        w = self.weight  # (C_out, C_in, 3): [cap-cup, id, swap]
+        x_ch = x.movedim(-3, -1)  # (*prefix, n, n, C_in)
+        xt_ch = x.transpose(-2, -1).movedim(-3, -1)
+        out_ch = torch.nn.functional.linear(x_ch, w[:, :, 1]) + torch.nn.functional.linear(xt_ch, w[:, :, 2])
+        form = self._cached_form_22(x.device, x.dtype)
+        if self._fast_22_mode == "O":
+            tr = x.diagonal(dim1=-2, dim2=-1).sum(dim=-1)  # (*prefix, C_in)
+        else:
+            tr = (x * form).sum(dim=(-2, -1))
+            if self.signed_cap:
+                tr = -tr
+        cc = torch.nn.functional.linear(tr, w[:, :, 0])  # (*prefix, C_out)
+        out = out_ch.movedim(-1, -3) + cc.unsqueeze(-1).unsqueeze(-1) * form
+        return out
+
     def _forward_algorithm1(self, x: torch.Tensor) -> torch.Tensor:
         """Apply all diagram basis elements using Pearce-Crump's Algorithm 1."""
-        prefix_shape = x.shape[: x.ndim - self.k - 1]  # () or (B,)
+        if self._fast_22_mode is not None:
+            return self._forward_fast_22(x)
+        prefix_shape = x.shape[: x.ndim - self.k - 1]  # (), (B,), or arbitrary (*prefix,)
+        if len(prefix_shape) > 1:
+            tail = x.shape[-self.k :] if self.k > 0 else ()
+            x_in = x.reshape(-1, self.in_channels, *tail)
+            basis_outs = torch.stack([plan(x_in) for plan in self._plans], dim=0)
+            out = torch.einsum("ocd,bcd...->bo...", self.weight, basis_outs.movedim(0, 2))
+            return out.reshape(*prefix_shape, self.out_channels, *((self.n,) * self.l))
         # Apply each diagram plan to x (shape: prefix + (in_channels,) + (n,)*k)
         # -> basis_outs: (num_basis, *prefix, in_channels, n, ..., n)
         basis_outs = torch.stack([plan(x) for plan in self._plans], dim=0)
@@ -217,7 +274,7 @@ class EquivariantLinear(nn.Module):
         bias = self._compute_bias(device=x.device, dtype=x.dtype)
         if bias is not None:
             if prefix_shape:
-                out = out + bias.unsqueeze(0)
+                out = out + bias.view(*((1,) * len(prefix_shape)), *bias.shape)
             else:
                 out = out + bias
         return out

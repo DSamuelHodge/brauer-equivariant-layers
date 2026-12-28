@@ -444,6 +444,37 @@ Because $W = 4$ gives full rank $4 = 2m$, the quadratic Williamson invariant $I_
 
 *Training protocol (`examples/bench_sp_crown.py`):* 250 epochs, `N_train = 384`, `N_val = 64`, `N_test = 64`, `N_roll = 6`, AdamW + `CosineAnnealingLR`, batch size 64, gradient clipping 5.0; discrete maps (`HenonNet`, `LA-SympNet`, `G-SympNet`) trained with a 1→2→4→8-step trajectory curriculum MSE and validation LR sweep (`1e-3, 3e-3, 1e-2`). Training times on L4: `BrauerAlg (full)` `50.7s`, `trace_r2` `42.6s`, `LA-SympNet` `33.9s`, `HenonNet` `28.8s`, `G-SympNet` `19.6s`, `WindowSympGNN` `6.6s`, `Plain HNN` `5.2s`.
 
+### 6.10 Cartesian `BrauerAlg O(3)` vs Compact & Gated `e3nn` on MD17 Ethanol (Tesla T4)
+
+PR #14 fixes arbitrary leading batch dimensions `(*prefix, C_in, n, ..., n)` in `EquivariantLinear` (`backend="algorithm1"` and bias broadcast), adds an exact closed-form `O(n)` / `Sp(2m)` `(k=2, l=2)` 3-diagram fast path via 2D BLAS `F.linear` (zero diagram-plan loops, full `create_graph=True` support; **1.41×–2.44×** faster forward and **1.26×–1.34×** faster `fwd+create_graph` on CPU for `n=4,6`), and promotes `BrauerAlgMD17EnergyForce` (`examples/bench_molecular_o3.py`) using rank-1 dipoles, rank-2 covariances, `OrthogonalAlgebraicLayer`, and optional parity-odd `SO(3)` triple-product chirality features (zero Clebsch–Gordan transforms, zero spherical harmonics).
+
+*Tesla T4 (`PyTorch 2.14.1+cu130`, seed `0`, exact `§6.6` `md17_ethanol.npz` split seed `2026`, fresh `SO(3)` rotation seed `77`, `Adam + CosineAnnealingLR`, loss `(E_p - E)^2 + 10 (F_p - F)^2`, grad clip `10.0`):*
+
+**Split A — Low-Data `§6.6` Match (`n_train=160, n_test=80, epochs=200, bs=full`):**
+
+| Model | Params | Time (s) | Peak MB | E-MAE | F-MAE | gOOD F | F EquivRMSE |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `Brauer SO(3) pair-E` (2-body) | `1,450` | `2.21` | `30.9` | `3.022` | `19.091` | `19.232` | `2.70e-07` |
+| `BrauerAlg O(3) 1h-node` | `6,623` | `9.24` | `60.9` | `3.549` | `10.351` | `10.262` | `3.77e-05` |
+| **`BrauerAlg O(3) 1h-edge`** | **`10,240`** | **`10.92`** | **`105.4`** | `1.951` | `7.706` | `7.687` | `4.89e-05` |
+| `BrauerAlg O(3) 2h-edge` | `14,366` | `17.33` | `135.7` | `2.219` | `7.758` | `7.649` | `5.32e-05` |
+| **`e3nn (0e+1o+2e)`** (1-layer) | `10,025` | `4.89` | `48.8` | **`1.170`** | **`4.182`** | **`4.182`** | `4.89e-05` |
+| `e3nn-Gate (lmax=2, 2L)` | `32,201` | `17.10` | `212.4` | `2.851` | `7.798` | `7.866` | `3.53e-05` |
+| `Plain MLP` | `6,017` | `0.95` | `18.3` | `9.354` | `19.978` | `21.017` | `1.68e+01` |
+
+**Split B — Larger Ethanol Split (`n_train=1000, n_test=200, epochs=120, bs=64`):**
+
+| Model | Params | Time (s) | Peak MB | E-MAE | F-MAE | gOOD F | F EquivRMSE |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `Brauer SO(3) pair-E` (2-body) | `1,450` | `15.09` | `22.9` | `3.613` | `8.763` | `8.711` | `3.66e-05` |
+| `BrauerAlg O(3) 1h-node` | `6,623` | `79.57` | `34.7` | `0.926` | `1.916` | `1.908` | `5.81e-05` |
+| **`BrauerAlg O(3) 1h-edge`** | **`10,240`** | **`109.40`** | **`51.9`** | `0.747` | **`1.544`** | **`1.545`** | `5.69e-05` |
+| `e3nn (0e+1o+2e)` (1-layer) | `10,025` | `50.02` | `30.0` | `0.615` | `1.920` | `1.903` | `4.97e-05` |
+| `e3nn-Gate (lmax=2, 2L)` | `32,201` | `158.40` | `94.7` | **`0.587`** | `1.621` | `1.611` | `4.62e-05` |
+| `Plain MLP` | `6,017` | `7.22` | `17.7` | `3.763` | `16.844` | `18.891` | `1.28e+01` |
+
+*Key findings & honest calibration:* At `n_train=1000`, parameter-matched `BrauerAlg O(3) 1h-edge` (`10,240` params) reduces force MAE by **19.6%** vs compact 1-layer `e3nn (0e+1o+2e)` (`1.544` vs `1.920`) and **4.7%** vs 2-layer NequIP-style `e3nn-Gate (lmax=2, 2L)` (`1.544` vs `1.621`) while using **3.1× fewer parameters**, **1.45× less wall-clock time** (`109.4s` vs `158.4s`), and **1.82× less VRAM** (`51.9` vs `94.7 MB`). Even `1h-node` (`6,623` params, 34% smaller) matches compact `e3nn` on force MAE (`1.916` vs `1.920`). At low data (`n_train=160`), compact 1-layer `e3nn` still wins (`4.182` vs `7.706`), while `1h-edge` outperforms `e3nn-Gate` on both energy and forces (`1.951/7.706` vs `2.851/7.798`). *Caveat:* These results do **not** claim SOTA against full multi-layer production potentials (MACE, Allegro, NequIP with Bessel envelopes, `lmax >= 3`, and longer training schedules); `e3nn-Gate` edges `1h-edge` on `E-MAE` (`0.587` vs `0.747`) at `n=1000`, and chiral molecules require enabling the `SO(3)` triple-product channel (`chiral=True`). *(Note: `2h-edge` at `lr=0.008` timed out past Colab's 3-minute client limit; an earlier `lr=0.004` run on the same split completed in `159.9s`, `64.4 MB`, `E=0.687`, `F=2.277`, `Eq=5.38e-05`.)*
+
 ---
 
 ## 7. When to Use Brauer Layers vs Irrep (`e3nn`) and Symplectic (`SympNet`) Methods
