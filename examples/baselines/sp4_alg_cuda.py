@@ -726,6 +726,7 @@ __global__ void __launch_bounds__(32) sp4_alg_site_v4_noncoop(
 
 // Single-launch persistent cooperative-grid implicit midpoint kernel!
 // Collapses 28 kernel launches (2*(2+max_iters)) into 1 launch per step.
+// Uses a SINGLE unified loop so sp4_alg_site_eval_v4 is emitted once (cuts REG 232 -> ~155).
 template <bool USE_I4, int W_SZ, int G_IN, int G_H, int S_IN, int S_H>
 __global__ void __launch_bounds__(32) sp4_alg_midpoint_v4_coop(
     const double* __restrict__ z,
@@ -753,39 +754,24 @@ __global__ void __launch_bounds__(32) sp4_alg_midpoint_v4_coop(
         ws, lane, w_lin, pl, pr, g1_w, g1_b, g2_w, g2_b, s1_w, s1_b, s2_w, s2_b, s3_w
     );
 
-    if (!use_mid_init) {
-        // Stage 0: Euler half-step -> mid
+    // Unified stage schedule:
+    //   use_mid_init == 0: stage 0 = Euler half-step, stage 1 = init midpoint, stages 2..2+max_iters-1 = refine
+    //   use_mid_init != 0: stages 2..2+max_iters-1 = refine directly from caller-supplied mid_init
+    int start_stage = use_mid_init ? 2 : 0;
+    int end_stage = 2 + max_iters;
+    for (int stage = start_stage; stage < end_stage; ++stage) {
+        const double* z_eval = (stage == 0) ? z : mid;
         sp4_alg_site_eval_v4<USE_I4, W_SZ, G_IN, G_H, S_IN, S_H>(
-            z, gx0, gx1, pid, lane, b, a, N, mix_scale, bw0, bw1, ws
+            z_eval, gx0, gx1, pid, lane, b, a, N, mix_scale, bw0, bw1, ws
         );
         grid.sync();
+        double* out_z = (stage == 0) ? mid : z_next;
+        double* out_mid = (stage == 0 || stage + 1 == end_stage) ? nullptr : mid;
+        double scale = (stage == 0) ? (0.5 * dt) : dt;
         sp4_gather_omega_update_v4_inline<W_SZ>(
-            z, z, gx0, gx1, mid, nullptr, 0.5 * dt, pid, lane, b, a, N
+            z_eval, z, gx0, gx1, out_z, out_mid, scale, pid, lane, b, a, N
         );
-        grid.sync();
-
-        // Stage 1: initial midpoint evaluation -> z_next, mid
-        sp4_alg_site_eval_v4<USE_I4, W_SZ, G_IN, G_H, S_IN, S_H>(
-            mid, gx0, gx1, pid, lane, b, a, N, mix_scale, bw0, bw1, ws
-        );
-        grid.sync();
-        sp4_gather_omega_update_v4_inline<W_SZ>(
-            mid, z, gx0, gx1, z_next, mid, dt, pid, lane, b, a, N
-        );
-        if (max_iters > 0) grid.sync();
-    }
-
-    // Stage 2: fixed-point midpoint refinement
-    for (int it = 0; it < max_iters; ++it) {
-        sp4_alg_site_eval_v4<USE_I4, W_SZ, G_IN, G_H, S_IN, S_H>(
-            mid, gx0, gx1, pid, lane, b, a, N, mix_scale, bw0, bw1, ws
-        );
-        grid.sync();
-        double* next_mid = (it + 1 < max_iters) ? mid : nullptr;
-        sp4_gather_omega_update_v4_inline<W_SZ>(
-            mid, z, gx0, gx1, z_next, next_mid, dt, pid, lane, b, a, N
-        );
-        if (it + 1 < max_iters) grid.sync();
+        if (stage + 1 < end_stage) grid.sync();
     }
 }
 
