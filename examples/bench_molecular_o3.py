@@ -187,7 +187,7 @@ class BrauerAlgMD17EnergyForce(nn.Module):
         self.n_hops = int(n_hops)
         self.readout = readout
         self.chiral = bool(chiral)
-        self.norm_scale = math.sqrt(max(1.0, float(n_atoms - 1)))
+        self.norm_scale = 4.0
 
         self.z_emb = nn.Embedding(10, c_s)
         self.edge_w1 = nn.Sequential(
@@ -455,23 +455,25 @@ if HAS_E3NN:
             self.z_emb = nn.Embedding(10, hidden_s)
             self.irreps_sh = o3.Irreps.spherical_harmonics(lmax=2)
             irreps_in = o3.Irreps(f"{hidden_s}x0e")
-            irreps_h = o3.Irreps(f"{hidden_s}x0e + {hidden_g}x1o + {hidden_g}x2e")
+            irreps_scalars = o3.Irreps(f"{hidden_s}x0e")
             irreps_gates = o3.Irreps(f"{2 * hidden_g}x0e")
-            self.irreps_tp_out = irreps_h + irreps_gates
+            irreps_gated = o3.Irreps(f"{hidden_g}x1o + {hidden_g}x2e")
+            # CRITICAL: o3.Gate requires [scalars, gates, gated] order!
+            self.irreps_tp_out = irreps_scalars + irreps_gates + irreps_gated
 
             self.tp1 = o3.FullyConnectedTensorProduct(irreps_in, self.irreps_sh, self.irreps_tp_out, shared_weights=False)
             self.rbf1 = nn.Sequential(nn.Linear(n_rbf, 32), nn.SiLU(), nn.Linear(32, self.tp1.weight_numel))
             self.gate1 = Gate(
-                o3.Irreps(f"{hidden_s}x0e"), [torch.nn.functional.silu],
+                irreps_scalars, [torch.nn.functional.silu],
                 irreps_gates, [torch.sigmoid],
-                o3.Irreps(f"{hidden_g}x1o + {hidden_g}x2e"),
+                irreps_gated,
             )
             self.tp2 = o3.FullyConnectedTensorProduct(self.gate1.irreps_out, self.irreps_sh, self.irreps_tp_out, shared_weights=False)
             self.rbf2 = nn.Sequential(nn.Linear(n_rbf, 32), nn.SiLU(), nn.Linear(32, self.tp2.weight_numel))
             self.gate2 = Gate(
-                o3.Irreps(f"{hidden_s}x0e"), [torch.nn.functional.silu],
+                irreps_scalars, [torch.nn.functional.silu],
                 irreps_gates, [torch.sigmoid],
-                o3.Irreps(f"{hidden_g}x1o + {hidden_g}x2e"),
+                irreps_gated,
             )
             self.lin_self = o3.Linear(self.gate1.irreps_out, self.gate2.irreps_out)
             self.readout = nn.Sequential(
@@ -545,13 +547,13 @@ def run_split(
 
     specs: list[tuple[str, callable, float]] = [
         ("Brauer SO(3) pair-E", lambda: BrauerPairMD17EnergyForce(z, hidden=32), 0.015),
-        ("BrauerAlg O(3) 1h-node", lambda: BrauerAlgMD17EnergyForce(z, n_hops=1, readout="node"), 0.005),
-        ("BrauerAlg O(3) 1h-edge", lambda: BrauerAlgMD17EnergyForce(z, n_hops=1, readout="edge"), 0.005),
-        ("BrauerAlg O(3) 2h-edge", lambda: BrauerAlgMD17EnergyForce(z, n_hops=2, readout="edge"), 0.004),
+        ("BrauerAlg O(3) 1h-node", lambda: BrauerAlgMD17EnergyForce(z, n_hops=1, readout="node"), 0.01),
+        ("BrauerAlg O(3) 1h-edge", lambda: BrauerAlgMD17EnergyForce(z, n_hops=1, readout="edge"), 0.01),
+        ("BrauerAlg O(3) 2h-edge", lambda: BrauerAlgMD17EnergyForce(z, n_hops=2, readout="edge"), 0.008),
     ]
     if HAS_E3NN:
         specs.append(("e3nn (0e+1o+2e)", lambda: E3NNCompactMD17EnergyForce(z, hidden_s=12, hidden_v=4), 0.01))
-        specs.append(("e3nn-Gate (lmax=2,2L)", lambda: E3NNGatedMD17EnergyForce(z, hidden_s=16, hidden_g=6), 0.005))
+        specs.append(("e3nn-Gate (lmax=2,2L)", lambda: E3NNGatedMD17EnergyForce(z, hidden_s=12, hidden_g=4), 0.008))
     specs.append(("Plain MLP", lambda: PlainMD17EnergyForce(n_atoms=len(z), hidden=64), 0.01))
 
     bs_lbl = "full" if batch_size is None else str(batch_size)
