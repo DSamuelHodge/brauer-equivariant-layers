@@ -531,6 +531,60 @@ Stage 2 (PRs #16–#18, **231/231** pytest passing on Windows CPU, Colab Linux C
 
 *Same-harness invariant audit.* All `BrauerAlg` variants (`1h-edge v3`, `1h-undir v3`, `1h-undir nl poly`, `1h-undir nl chiral`) and `e3nn-Gate (lmax=2, 2L)` pass `SO(3)`, `O(3)` (chiral `det=-1` responds as expected), `T(3)`, same-species `S_N`, `sum F_i = 0`, `sum r_i x F_i = 0` to `1e-15`–`1e-17` and central-FD to `1e-10`. The earlier `SN = 8.9e-02 / 2.3e-01` discrepancy on `E3NNCompactMD17EnergyForce` is a benchmark-harness bug (`triu_indices` reads only `h[:, idx_j]` and adds the unflipped odd-parity `1o` message to both endpoints), **not** a property of `e3nn` itself.
 
+### 6.12 Stage 3 Validation: Multi-Molecule, Multi-Seed Study & Robustness (Tesla T4)
+
+Following the merge of PRs #16–#18 (`a0441ac`), Stage 3 (`examples/bench_stage3_validation.py`, `tests/test_stage3_validation.py`) validates the full stack—Brauer algebra + undirected $E/2$ readout + $C^2$ polynomial envelope + sparse neighbor lists + `CUDAGraphForceTrainer`—without further optimization.
+
+**1. Matched 4-Molecule, 3-Seed Validation (`1000/200, 60 ep, bs=64, seeds=(0,1,2)`, exact `15×64 + 1×40` partial batch, Tesla T4):**
+
+| Molecule (`N`) | `BrauerAlg 1h-undir (poly C², asinh)` (`10,240` params) | `e3nn-Gate (lmax=2, 2L)` (`32,201` params) | Speedup | E-MAE Δ | F-MAE Δ |
+|---|---|---|---:|---:|---:|
+| Ethanol (`N=9`) | **`14.0 s`** \| `E=0.921±0.181` \| `F=2.337±0.265` \| `gOOD=2.317±0.264` | `29.3 s` \| `E=1.128±0.211` \| `F=2.573±0.237` \| `gOOD=2.564±0.228` | **`2.09×`** | `-18.4%` | `-9.2%` |
+| Uracil (`N=12`) | **`15.5 s`** \| `E=0.829±0.036` \| `F=3.125±0.366` \| `gOOD=3.163±0.375` | `46.9 s` \| `E=0.858±0.024` \| `F=3.549±0.022` \| `gOOD=3.601±0.045` | **`3.03×`** | `-3.4%` | `-11.9%` |
+| Salicylic (`N=16`) | **`18.2 s`** \| `E=1.128±0.123` \| `F=3.544±0.147` \| `gOOD=3.611±0.138` | `78.9 s` \| `E=1.610±0.206` \| `F=4.734±0.585` \| `gOOD=4.814±0.602` | **`4.34×`** | `-29.9%` | `-25.1%` |
+| Aspirin (`N=21`) | **`21.8 s`** \| `E=2.162±0.132` \| `F=4.062±0.357` \| `gOOD=4.077±0.360` | `131.5 s` \| `E=2.836±0.255` \| `F=5.502±0.466` \| `gOOD=5.523±0.473` | **`6.03×`** | `-23.8%` | `-26.2%` |
+
+*(Aspirin `1h-undir (cos, asinh)` at the same 3-seed protocol: `21.9 s | E=2.016±0.150 | F=4.236±0.393 | gOOD=4.250±0.398 | Eq=9.72e-05`. Note: `EquivRMSE` remained `5.23e-05..9.77e-05` for Brauer and `4.55e-05..8.69e-05` for `e3nn-Gate`.)*
+
+`BrauerAlg` wins **4/4** molecular classes (flexible alcohol, heteroaromatic ring, H-bonded aromatic, bulky ester) on `E-MAE`, `F-MAE`, and `gOOD F` with **`3.14×` fewer parameters**, while the wall-clock speedup scales monotonically with atom count (**`2.09× → 3.03× → 4.34× → 6.03×`**).
+
+**2. Large Sparse Scaling (`N=36, 48, 64`, `rcut=4.0`, Tesla T4):**
+
+| System (`N, B`, density, avg nbrs) | `1h-undir (all-pairs, CG)` | `1h-undir (nl, poly, eager)` | VRAM Δ |
+|---|---:|---:|---:|
+| `N=36, B=16`, `27.5%` (`9.6`) | **`15.02 ms`** \| `291.7 MB` | `68.61 ms` \| **`220.1 MB`** | `-24.5%` |
+| `N=48, B=8`, `19.7%` (`9.2`) | **`14.80 ms`** \| `298.4 MB` | `50.43 ms` \| **`225.8 MB`** | `-24.3%` |
+| `N=64, B=4`, `12.8%` (`8.1`) | **`11.43 ms`** \| `306.1 MB` | `48.09 ms` \| **`234.6 MB`** | `-23.4%` |
+
+*(Includes captured CUDA Graph pool + Adam state; isolated single-step activation VRAM drops `-72.3%` on `Sparse48` per §6.11. Because dynamic `nonzero()` neighbor lists cannot be captured directly in a static `CUDAGraph`, eager sparse `nl` stays launch-bound on T4 even at `12.8%` density—motivating padded fixed-capacity neighbor lists for future GPU work.)*
+
+**3. Neighbor-List Validation (Real MD17 Densities, Isolation & $C^1$/$C^2$ Convergence):**
+- Real densities across `rcut = 2.5 / 3.0 / 3.5 / 4.0 / 5.0 / 6.0 Å`:
+  - `ethanol (N=9)`: `68.4% | 85.9% | 96.9% | 99.3% | 100.0% | 100.0%`
+  - `uracil (N=12)`: `47.5% | 58.9% | 70.8% | 84.1% | 97.7% | 100.0%`
+  - `salicylic (N=16)`: `35.9% | 46.4% | 55.4% | 68.4% | 86.8% | 96.9%`
+  - `aspirin (N=21)`: `25.9% | 34.2% | 42.6% | 52.0% | 71.6% | 85.7%`
+- Empty graph error vs all-pairs: **`0.00e+00`**; partially isolated atom error: **`5.55e-17`** (`|F_iso| = 0.00e+00`).
+- Dimer continuity sweep (`r = r_c ± δ`, `float64`): `cosine` ($C^1$) scales as `dE ∝ δ²` (`2.53e-08 → 2.53e-14`), `dF ∝ δ` (`5.06e-05 → 5.06e-08`), constant Hessian jump `ddF = 5.06e-02`; `polynomial` ($C^2$) scales as `dE ∝ δ³` (`5.12e-11 → 4.86e-17`), `dF ∝ δ²` (`1.54e-07 → 1.54e-13`), `ddF ∝ δ` (`3.07e-04 → 3.08e-07`, **164,000× smoother** at `δ=1e-6`).
+
+**4. `CUDAGraphForceTrainer` Robustness (`create_graph=True`, Tesla T4):**
+- Batch sizes `B = 16 / 32 / 64 / 128`: `loss_err = 0.00e+00` across all four; `param_err = 7.45e-09` (`B=16`) and `0.00e+00` (`B=32, 64, 128`).
+- Full partial-batch epoch (`1000, bs=64 → 15 full + 1×40 eager`): **`param_err = 0.00e+00`** (`captures=1, replays=15, eager=1`).
+- Dynamic shape recapture (`32, 32, 64, 64, 16, 16`): `captures=3, replays=6, ok=True`.
+- Checkpoint/restart (`Aspirin N=21, B=16, 6+6 steps`): **`max_param_err = 0.00e+00`**.
+- **Critical `.grad` buffer lifetime fix (`079dcb5`):** Always call `opt.zero_grad(set_to_none=False)` after CUDA Graph capture (`set_to_none=True` frees the `.grad` pointers baked into replay kernels); verified bitwise exact (`max_param_err = 0.00e+00`, `last_loss = 390.3289` vs `390.3289`) over 3 full epochs with pre-capture and partial batches.
+
+**5. Controlled `2 × 2` Ablation (`cutoff_type × edge_asinh`, Ethanol `1000/200, 60 ep, seeds=(0,1,2)`, T4):**
+
+| Configuration | E-MAE | F-MAE | gOOD F | `EqRMSE` | Tail `‖g‖` |
+|---|---:|---:|---:|---:|---:|
+| `cos, asinh=True` | `0.918 ± 0.102` | `2.474 ± 0.067` | `2.459 ± 0.056` | `5.44e-05` | `99.0` |
+| `cos, asinh=False` | `1.033 ± 0.166` | `2.458 ± 0.280` | `2.445 ± 0.270` | `5.66e-05` | `104.0` |
+| `poly C², asinh=True` | `0.921 ± 0.181` | `2.337 ± 0.265` | `2.317 ± 0.264` | **`5.23e-05`** | `98.8` |
+| `poly C², asinh=False` | **`0.917 ± 0.135`** | **`2.173 ± 0.167`** | **`2.165 ± 0.154`** | `5.80e-05` | **`78.3`** |
+
+Across both `60 ep` (above) and `120 ep` (§6.11), `poly C²` consistently outperforms `cosine` on force MAE, while `edge_asinh=True` wins on `120 ep` (`poly C²`) and lowers variance on `60 ep` (`cosine`). Both knobs therefore remain explicit architectural choices. *(Follow-up: complete the same `2 × 2` grid on Uracil and Salicylic when running on a fresh T4 session—the original Colab scratchpad disconnected before Uracil finished.)*
+
 ---
 
 ## 7. When to Use Brauer Layers vs Irrep (`e3nn`) and Symplectic (`SympNet`) Methods
