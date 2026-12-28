@@ -14,10 +14,13 @@ and intrinsically symplectic integration:
 
 from __future__ import annotations
 
+from typing import Literal
+
 import torch
 import torch.nn as nn
 
-from brauer_equivariant import EquivariantLinear
+from brauer_equivariant import EquivariantLinear, SymplecticAlgebraicLayer
+from brauer_equivariant.layers import _apply_omega_right
 
 
 def implicit_midpoint_step(
@@ -37,12 +40,14 @@ def implicit_midpoint_step(
     # Warm start with explicit midpoint predictor for faster convergence
     k1 = rhs_fn(z)
     z_next = z + dt * rhs_fn(z + 0.5 * dt * k1)
+    check_tol = tol > 0.0
     for _ in range(max_iters):
         mid = 0.5 * (z + z_next)
         z_cand = z + dt * rhs_fn(mid)
-        diff = (z_cand - z_next).abs().max()
+        if check_tol:
+            diff = (z_cand - z_next).abs().max()
         z_next = (1.0 - damping) * z_next + damping * z_cand
-        if float(diff.detach().item()) < tol:
+        if check_tol and float(diff.detach().item()) < tol:
             break
     return z_next
 
@@ -189,3 +194,147 @@ class BrauerSympNetHybrid(nn.Module):
             return self.gnn(s, create_graph=create_graph)
 
         return implicit_midpoint_step(_rhs, z, self.dt, max_iters=self.midpoint_iters, tol=1e-6)
+
+
+class BrauerAlgSympGNN(nn.Module):
+    """Ring-stencil Hamiltonian network powered by ``SymplecticAlgebraicLayer``.
+
+    For each site ``a in 0..N-1``, forms the local ``W``-site phase-space covariance
+    tensor ``X_a = sum_{r=0}^{W-1} z_{a+r} z_{a+r}^T`` in ``Sym^2(R^{2m})``, feeds the
+    neighbor pair ``[X_a, X_{a+1}]`` through ``SymplecticAlgebraicLayer`` (computing
+    cross-site bilinear products ``(L X) Omega (R X)`` and even Williamson traces
+    ``tr((X Omega)^{2r})``), and maps the resulting strictly ``Sp(2m)``-invariant
+    scalars through a shared smooth potential MLP to obtain ``H(z)``.
+
+    Because every site shares the exact same algebraic layer and scalar head,
+    ``H(z)`` is simultaneously ``C_N``-cyclic-invariant and globally
+    ``Sp(2m)``-invariant, so ``dz/dt = Omega grad_z H(z)`` preserves:
+      - exact global ``Sp(2m)`` equivariance,
+      - exact ``C_N`` ring-shift equivariance,
+      - all ``m(2m+1)`` quadratic Noether Casimirs ``sum_i z_i z_i^T`` under
+        implicit midpoint integration,
+      - ``O(1)`` parameter count independent of lattice size ``N``.
+
+    Ablation ``mode`` options (identical width/head architecture):
+      - ``"full"``: ``X Omega X`` bilinear generator + even traces ``r=2,4`` + cross-site ``J_ab``
+      - ``"no_quad"``: disables ``X Omega X`` and cross-site ``J_ab``; keeps traces ``r=2,4``
+      - ``"trace_r2"``: keeps ``X Omega X`` and ``J_ab``; caps traces at ``r=2`` (drops ``I_4``)
+      - ``"no_alg"``: linear Brauer + ``r=2`` trace only (no ``X Omega X``, no ``I_4``, no ``J_ab``)
+    """
+
+    def __init__(
+        self,
+        node_dim: int,
+        omega: torch.Tensor,
+        window: int = 4,
+        hidden_channels: int = 2,
+        mlp_hidden: int = 24,
+        mode: Literal["full", "no_quad", "trace_r2", "no_alg"] = "full",
+    ) -> None:
+        super().__init__()
+        if mode not in ("full", "no_quad", "trace_r2", "no_alg"):
+            raise ValueError(f"Unsupported mode={mode!r}.")
+        self.node_dim = int(node_dim)
+        self.window = int(window)
+        self.hidden_channels = int(hidden_channels)
+        self.mode = mode
+        self.register_buffer("omega", omega)
+
+        self.use_quad = mode in ("full", "trace_r2")
+        self.use_i4 = mode in ("full", "no_quad")
+        max_trace_order = 4 if self.use_i4 else 2
+
+        # Shared Sp(2m) algebraic block over neighbor pair [X_a, X_{a+1}]
+        self.alg = SymplecticAlgebraicLayer(
+            n=self.node_dim,
+            in_channels=2,
+            out_channels=self.hidden_channels,
+            max_trace_order=max_trace_order,
+            mix_scale=0.5,
+            residual=False,
+            enable_quadratic=self.use_quad,
+            even_traces_only=True,
+        )
+
+        # Invariant readout features per site:
+        #   - tr((Y_c Omega)^2) for each channel c (and raw I2(X_a))
+        #   - if use_i4: tr((Y_c Omega)^4) for each channel c (and raw I4(X_a))
+        #   - if use_quad: cross-site bilinear J(Y_0, Y_1) = tr((Y_0 Omega Y_1 Omega)^2)
+        #     and raw J(X_a, X_{a+1})
+        n_inv = self.hidden_channels + 1
+        if self.use_i4:
+            n_inv += self.hidden_channels + 1
+        if self.use_quad:
+            n_inv += 2 if self.hidden_channels >= 2 else 1
+
+        self.site_mlp = nn.Sequential(
+            nn.Linear(n_inv, mlp_hidden),
+            nn.SiLU(),
+            nn.Linear(mlp_hidden, mlp_hidden),
+            nn.SiLU(),
+            nn.Linear(mlp_hidden, 1),
+        )
+
+    def _local_moments(self, z: torch.Tensor) -> torch.Tensor:
+        # z: (..., N, d) -> X: (..., N, d, d)
+        outer = z.unsqueeze(-1) * z.unsqueeze(-2)
+        x = outer
+        for r in range(1, self.window):
+            x = x + torch.roll(outer, shifts=-r, dims=-3)
+        return x
+
+    def energy(self, z: torch.Tensor) -> torch.Tensor:
+        # Supports both (B, N, d) and unbatched (N, d) for torch.func.vmap(grad)
+        unbatched = z.ndim == 2
+        if unbatched:
+            z = z.unsqueeze(0)
+        b, n_nodes, d = z.shape
+        x_a = self._local_moments(z)
+        x_b = torch.roll(x_a, shifts=-1, dims=1)
+        x_pair = torch.stack((x_a, x_b), dim=2)  # (B, N, 2, d, d)
+        y = self.alg(x_pair.reshape(b * n_nodes, 2, d, d)).reshape(
+            b, n_nodes, self.hidden_channels, d, d
+        )
+
+        # Raw local invariant I2 (and optionally I4, J) + transformed channel invariants
+        xa_om = _apply_omega_right(x_a, d)
+        xa_om2 = torch.matmul(xa_om, xa_om)
+        feats: list[torch.Tensor] = [
+            torch.asinh(-0.5 * xa_om2.diagonal(dim1=-2, dim2=-1).sum(dim=-1)).unsqueeze(-1)
+        ]
+
+        y_om = _apply_omega_right(y, d)
+        y_om2 = torch.matmul(y_om, y_om)
+        feats.append(torch.asinh(-0.5 * y_om2.diagonal(dim1=-2, dim2=-1).sum(dim=-1)))
+
+        if self.use_i4:
+            xa_om4 = torch.matmul(xa_om2, xa_om2)
+            feats.append(
+                torch.asinh(0.5 * xa_om4.diagonal(dim1=-2, dim2=-1).sum(dim=-1)).unsqueeze(-1)
+            )
+            y_om4 = torch.matmul(y_om2, y_om2)
+            feats.append(torch.asinh(0.5 * y_om4.diagonal(dim1=-2, dim2=-1).sum(dim=-1)))
+
+        if self.use_quad:
+            xb_om = _apply_omega_right(x_b, d)
+            x_ab = torch.matmul(xa_om, xb_om)
+            j_raw = torch.matmul(x_ab, x_ab).diagonal(dim1=-2, dim2=-1).sum(dim=-1)
+            feats.append(torch.asinh(j_raw).unsqueeze(-1))
+            if self.hidden_channels >= 2:
+                y01 = torch.matmul(y_om[:, :, 0], y_om[:, :, 1])
+                j_y = torch.matmul(y01, y01).diagonal(dim1=-2, dim2=-1).sum(dim=-1)
+                feats.append(torch.asinh(j_y).unsqueeze(-1))
+
+        inv_vec = torch.cat(feats, dim=-1)
+        h = self.site_mlp(inv_vec).sum(dim=(-2, -1))
+        return h.squeeze(0) if unbatched else h
+
+    def forward(self, z: torch.Tensor, create_graph: bool | None = None) -> torch.Tensor:
+        with torch.enable_grad():
+            zr = z if z.requires_grad else z.detach().requires_grad_(True)
+            h = self.energy(zr)
+            cg = self.training if create_graph is None else create_graph
+            grad_z = torch.autograd.grad(
+                h.sum(), zr, create_graph=cg, retain_graph=cg
+            )[0]
+        return torch.einsum("ij,...pj->...pi", self.omega, grad_z)

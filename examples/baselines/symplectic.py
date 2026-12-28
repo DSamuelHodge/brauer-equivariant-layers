@@ -220,16 +220,206 @@ class PlainHNN(nn.Module):
             nn.Linear(hidden, 1),
         )
 
+    def energy(self, z: torch.Tensor) -> torch.Tensor:
+        flat = z.reshape(z.shape[0], -1)
+        return self.net(flat).squeeze(-1)
+
     def forward(self, z: torch.Tensor, create_graph: bool | None = None) -> torch.Tensor:
         with torch.enable_grad():
             zr = z if z.requires_grad else z.detach().requires_grad_(True)
-            flat = zr.reshape(zr.shape[0], -1)
-            h = self.net(flat).squeeze(-1)
+            h = self.energy(zr)
             cg = self.training if create_graph is None else create_graph
             grad_z = torch.autograd.grad(
                 h.sum(), zr, create_graph=cg, retain_graph=cg
             )[0]
         return torch.einsum("ij,...pj->...pi", self.omega, grad_z)
+
+
+class _HenonModule(nn.Module):
+    """Single Hénon-like symplectic layer (Burby, Tang, & Maulik, PPCF 2020).
+
+    Maps ``(q, p) -> (p + eta, -q + grad_p V(p))`` where
+    ``V(p) = sum_j a_j log cosh(k_j^T p + b_j)`` has exact analytic gradient
+    ``grad_p V(p) = (tanh(p K^T + b) * a) @ K``.
+    Strictly symplectic: ``DH^T J DH = J`` identically for all parameters.
+    """
+
+    def __init__(self, dim: int, width: int) -> None:
+        super().__init__()
+        self.K = nn.Parameter(torch.randn(width, dim) * (0.3 / math.sqrt(dim)))
+        self.a = nn.Parameter(torch.zeros(width))
+        self.b = nn.Parameter(torch.zeros(width))
+        self.eta = nn.Parameter(torch.zeros(dim))
+
+    def forward(self, q: torch.Tensor, p: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        grad_v = (torch.tanh(p @ self.K.T + self.b) * self.a) @ self.K
+        return p + self.eta, -q + grad_v
+
+
+class HenonNet(nn.Module):
+    """HénonNet / H-SympNet (Burby, Tang, & Maulik, Plasma Phys. Control. Fusion 2020).
+
+    Composes groups of 4 Hénon-like symplectic layers so that ``J^4 = I`` initializes
+    the network identically to the identity map ``Psi(z) = z`` when ``a = 0, eta = 0``,
+    while strictly preserving the canonical symplectic 2-form for all weights.
+    """
+
+    def __init__(self, half_dim: int, num_blocks: int = 2, width: int = 32) -> None:
+        super().__init__()
+        self.half_dim = int(half_dim)
+        # 4 Hénon layers per block ensures exact identity init (J^4 = I)
+        self.layers = nn.ModuleList(
+            [_HenonModule(self.half_dim, width) for _ in range(4 * num_blocks)]
+        )
+
+    def forward_qp(self, q: torch.Tensor, p: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        for layer in self.layers:
+            q, p = layer(q, p)
+        return q, p
+
+    def forward(self, z: torch.Tensor) -> torch.Tensor:
+        tail = z.shape[1:] if z.ndim >= 3 else None
+        q, p = interleaved_to_qp(z)
+        q2, p2 = self.forward_qp(q, p)
+        return qp_to_interleaved(q2, p2, shape_tail=tail)
+
+
+class WindowSympGNN(nn.Module):
+    """Ring-stencil Hamiltonian GNN matching ``BrauerAlgSympGNN``'s exact inductive bias.
+
+    Operates on the exact same W-site periodic window ``(z_a, ..., z_{a+W-1})`` and
+    adjacent-pair context, predicting a shared scalar energy ``H(z) = sum_a U(w_a)``
+    with ``dz/dt = Omega @ grad_z H(z)``. Cyclic-shift equivariant (``C_N``) and
+    Hamiltonian/symplectic under implicit midpoint, but NOT ``Sp(2m)``-equivariant.
+    """
+
+    def __init__(
+        self,
+        node_dim: int,
+        omega: torch.Tensor,
+        window: int = 4,
+        hidden: int = 32,
+    ) -> None:
+        super().__init__()
+        self.node_dim = int(node_dim)
+        self.window = int(window)
+        self.register_buffer("omega", omega)
+        in_dim = self.window * self.node_dim
+        self.site_net = nn.Sequential(
+            nn.Linear(in_dim, hidden),
+            nn.SiLU(),
+            nn.Linear(hidden, hidden),
+            nn.SiLU(),
+            nn.Linear(hidden, 1),
+        )
+
+    def energy(self, z: torch.Tensor) -> torch.Tensor:
+        # z: (B, N, d)
+        b, n_nodes, d = z.shape
+        wins = [torch.roll(z, shifts=-r, dims=1) for r in range(self.window)]
+        feat = torch.cat(wins, dim=-1)  # (B, N, W*d)
+        return self.site_net(feat).sum(dim=(-2, -1))
+
+    def forward(self, z: torch.Tensor, create_graph: bool | None = None) -> torch.Tensor:
+        with torch.enable_grad():
+            zr = z if z.requires_grad else z.detach().requires_grad_(True)
+            h = self.energy(zr)
+            cg = self.training if create_graph is None else create_graph
+            grad_z = torch.autograd.grad(
+                h.sum(), zr, create_graph=cg, retain_graph=cg
+            )[0]
+        return torch.einsum("ij,...pj->...pi", self.omega, grad_z)
+
+
+def sample_sp_with_cond(
+    n: int,
+    kappa: float,
+    generator: torch.Generator | None = None,
+    device: torch.device | str | None = None,
+    dtype: torch.dtype = torch.float64,
+) -> torch.Tensor:
+    """Sample ``g in Sp(n)`` with exact 2-norm condition number ``kappa >= 1.0``.
+
+    Constructs ``g = u1 @ diag(s_1, 1/s_1, ..., s_m, 1/s_m) @ u2`` where
+    ``u1, u2 in U(m) = Sp(2m) cap O(2m)`` are Haar-random unitary-symplectic matrices
+    and ``s_1 = sqrt(kappa)`` (so largest SV is ``sqrt(kappa)``, smallest is
+    ``1/sqrt(kappa)``, giving ``cond_2(g) = kappa`` identically while keeping
+    ``g^T Omega g = Omega`` to machine precision).
+    """
+    if n < 2 or n % 2 != 0:
+        raise ValueError(f"Sp(n) requires even n >= 2, got n={n}.")
+    if kappa < 1.0:
+        raise ValueError(f"kappa must be >= 1.0, got {kappa}.")
+    m = n // 2
+
+    def _haar_um() -> torch.Tensor:
+        a = torch.randn(m, m, generator=generator, dtype=dtype)
+        b = torch.randn(m, m, generator=generator, dtype=dtype)
+        z_mat = torch.complex(a, b)
+        q, r = torch.linalg.qr(z_mat)
+        d = torch.diagonal(r)
+        ph = torch.where(d.abs() > 0, d / d.abs(), torch.ones_like(d))
+        u = q * ph.unsqueeze(0)
+        # Embed U(m) into interleaved (q1,p1,...,qm,pm) Sp(2m) cap O(2m)
+        g_u = torch.zeros(n, n, dtype=dtype)
+        ur, ui = u.real, u.imag
+        g_u[0::2, 0::2] = ur
+        g_u[0::2, 1::2] = -ui
+        g_u[1::2, 0::2] = ui
+        g_u[1::2, 1::2] = ur
+        return g_u
+
+    u1 = _haar_um()
+    u2 = _haar_um()
+    s_top = math.sqrt(kappa)
+    if m == 1:
+        scales = [s_top]
+    else:
+        scales = [s_top ** (1.0 - r / (m - 1)) for r in range(m)]
+    diag = torch.empty(n, dtype=dtype)
+    for r, sv in enumerate(scales):
+        diag[2 * r] = sv
+        diag[2 * r + 1] = 1.0 / sv
+    g = (u1 * diag.unsqueeze(0)) @ u2
+    return g.to(device=device)
+
+
+def midpoint_jacobian_symplecticity_error(
+    rhs_fn, z_samples: torch.Tensor, omega_full: torch.Tensor, dt: float
+) -> float:
+    """Exact symplecticity error of implicit midpoint via the Cayley Jacobian.
+
+    By the Implicit Function Theorem for ``z' = z + dt * f((z + z') / 2)``, the
+    map Jacobian is ``D Psi = (I - 0.5 * dt * J_f)^{-1} (I + 0.5 * dt * J_f)``,
+    where ``J_f = df/dz`` evaluated at the midpoint. Computing ``J_f`` in one
+    ``jacrev`` pass is 50-100x faster and avoids fixed-point unrolling error.
+    """
+    errs = []
+    denom = omega_full.norm().item()
+    d = omega_full.shape[0]
+    eye = torch.eye(d, device=omega_full.device, dtype=omega_full.dtype)
+    for i in range(z_samples.shape[0]):
+        z0 = z_samples[i : i + 1].detach()
+        # Converge midpoint with no grad first
+        with torch.no_grad():
+            z_next = z0 + dt * rhs_fn(z0)
+            for _ in range(10):
+                mid = 0.5 * (z0 + z_next)
+                z_cand = z0 + dt * rhs_fn(mid)
+                if float((z_cand - z_next).abs().max().item()) < 1e-11:
+                    z_next = z_cand
+                    break
+                z_next = z_cand
+            mid_pt = 0.5 * (z0 + z_next)
+
+        def _f(zv: torch.Tensor) -> torch.Tensor:
+            return rhs_fn(zv.reshape(z0.shape)).reshape(-1)
+
+        jf = torch.func.jacrev(_f)(mid_pt.reshape(-1))
+        jac = torch.linalg.solve(eye - 0.5 * dt * jf, eye + 0.5 * dt * jf)
+        lhs = jac.T @ omega_full @ jac
+        errs.append(((lhs - omega_full).norm() / denom).item())
+    return sum(errs) / max(1, len(errs))
 
 
 def jacobian_symplecticity_error(

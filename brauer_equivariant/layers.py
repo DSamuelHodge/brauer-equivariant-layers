@@ -627,6 +627,8 @@ class SymplecticAlgebraicLayer(nn.Module):
         max_trace_order: int = 3,
         mix_scale: float = 0.5,
         residual: bool = True,
+        enable_quadratic: bool = True,
+        even_traces_only: bool = False,
     ) -> None:
         super().__init__()
         if n < 2 or n % 2 != 0:
@@ -637,18 +639,34 @@ class SymplecticAlgebraicLayer(nn.Module):
         self.max_trace_order = int(max(1, max_trace_order))
         self.mix_scale = float(mix_scale)
         self.residual = bool(residual and self.in_channels == self.out_channels)
+        self.enable_quadratic = bool(enable_quadratic)
+        self.even_traces_only = bool(even_traces_only)
+
+        if self.even_traces_only:
+            orders = tuple(r for r in range(2, self.max_trace_order + 1, 2))
+            if not orders:
+                raise ValueError(
+                    f"even_traces_only=True requires max_trace_order >= 2, got {self.max_trace_order}."
+                )
+        else:
+            orders = tuple(range(1, self.max_trace_order + 1))
+        self._trace_orders: tuple[int, ...] = orders
 
         self.linear = EquivariantLinear(
             "Sp", n=self.n, k=2, l=2, in_channels=self.in_channels, out_channels=self.out_channels, bias=True
         )
         # Learnable channel projections for the quadratic product A Omega B
-        self.proj_left = nn.Parameter(
-            torch.randn(self.out_channels, self.in_channels) * (0.3 / math.sqrt(self.in_channels))
-        )
-        self.proj_right = nn.Parameter(
-            torch.randn(self.out_channels, self.in_channels) * (0.3 / math.sqrt(self.in_channels))
-        )
-        inv_dim = self.in_channels * self.max_trace_order
+        if self.enable_quadratic:
+            self.proj_left = nn.Parameter(
+                torch.randn(self.out_channels, self.in_channels) * (0.3 / math.sqrt(self.in_channels))
+            )
+            self.proj_right = nn.Parameter(
+                torch.randn(self.out_channels, self.in_channels) * (0.3 / math.sqrt(self.in_channels))
+            )
+        else:
+            self.register_parameter("proj_left", None)
+            self.register_parameter("proj_right", None)
+        inv_dim = self.in_channels * len(self._trace_orders)
         h = max(8, min(24, 2 * inv_dim))
         self.gate_mlp = nn.Sequential(
             nn.Linear(inv_dim, h),
@@ -659,16 +677,19 @@ class SymplecticAlgebraicLayer(nn.Module):
         nn.init.zeros_(self.gate_mlp[-1].bias)
 
     def _trace_invariants(self, x_omega: torch.Tensor) -> torch.Tensor:
-        # x_omega: (*prefix, C_in, n, n) -> invariants: (*prefix, C_in * max_trace_order)
+        # x_omega: (*prefix, C_in, n, n) -> invariants: (*prefix, C_in * len(_trace_orders))
         prefix = x_omega.shape[:-3]
         feats = []
         cur = x_omega
-        for r in range(1, self.max_trace_order + 1):
+        wanted = set(self._trace_orders)
+        max_r = self._trace_orders[-1]
+        for r in range(1, max_r + 1):
             if r > 1:
                 cur = torch.matmul(cur, x_omega)
-            tr = cur.diagonal(dim1=-2, dim2=-1).sum(dim=-1)
-            feats.append(torch.asinh(tr))
-        return torch.stack(feats, dim=-1).reshape(*prefix, self.in_channels * self.max_trace_order)
+            if r in wanted:
+                tr = cur.diagonal(dim1=-2, dim2=-1).sum(dim=-1)
+                feats.append(torch.asinh(tr))
+        return torch.stack(feats, dim=-1).reshape(*prefix, self.in_channels * len(self._trace_orders))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # x: (*prefix, C_in, n, n)
@@ -677,19 +698,23 @@ class SymplecticAlgebraicLayer(nn.Module):
         # Gate smoothly in (-mix_scale, +mix_scale)
         gate = self.mix_scale * torch.tanh(self.gate_mlp(invs)).unsqueeze(-1).unsqueeze(-1)
 
-        # Bilinear symplectic product per output channel: (L X) Omega (R X)
-        # Never apply elementwise nonlinearities to equivariant tensors!
-        # Bound smoothly via strictly Sp(2m)-invariant scalar scaling from tr((Q Omega)^2).
-        left = torch.einsum("oc,...cij->...oij", self.proj_left, x_omega)
-        right = torch.einsum("oc,...cij->...oij", self.proj_right, x)
-        quad = torch.matmul(left, right)
-        q_om = _apply_omega_right(quad, self.n)
-        q_inv = torch.sqrt(
-            torch.matmul(q_om, q_om).diagonal(dim1=-2, dim2=-1).sum(dim=-1).abs() + 1e-6
-        ).unsqueeze(-1).unsqueeze(-1)
-        quad_bounded = quad / (1.0 + q_inv)
-
-        out = self.linear(x) + gate * quad_bounded
+        if self.enable_quadratic:
+            assert self.proj_left is not None and self.proj_right is not None
+            # Bilinear symplectic product per output channel: (L X) Omega (R X)
+            # Never apply elementwise nonlinearities to equivariant tensors!
+            # Bound smoothly via strictly Sp(2m)-invariant scalar scaling from tr((Q Omega)^2).
+            left = torch.einsum("oc,...cij->...oij", self.proj_left, x_omega)
+            right = torch.einsum("oc,...cij->...oij", self.proj_right, x)
+            quad = torch.matmul(left, right)
+            q_om = _apply_omega_right(quad, self.n)
+            q_inv = torch.sqrt(
+                torch.matmul(q_om, q_om).diagonal(dim1=-2, dim2=-1).sum(dim=-1).abs() + 1e-6
+            ).unsqueeze(-1).unsqueeze(-1)
+            quad_bounded = quad / (1.0 + q_inv)
+            out = self.linear(x) + gate * quad_bounded
+        else:
+            # Trace-gated linear modulation (preserves exact Sp(2m) equivariance without X Omega X)
+            out = self.linear(x) * (1.0 + gate)
         if self.residual:
             out = out + x
         return out
