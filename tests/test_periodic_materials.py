@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import sys
 from pathlib import Path
@@ -14,12 +15,19 @@ if str(_BENCH_DIR) not in sys.path:
     sys.path.insert(0, str(_BENCH_DIR))
 
 from brauer_equivariant import BrauerPeriodicCrystalPotential, audit_periodic_crystal
-from render_tables import render_from_dir
 from stillinger_weber import (
     SI_A0,
     diamond_silicon_unit_cell,
     stillinger_weber_efs,
 )
+
+
+def _load_local_render_from_dir():
+    spec = importlib.util.spec_from_file_location("periodic_render_tables", _BENCH_DIR / "render_tables.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.render_from_dir
 
 
 def test_stillinger_weber_diamond_silicon_equilibrium() -> None:
@@ -67,6 +75,6 @@ def test_periodic_v1_schema_and_renderer(tmp_path: Path) -> None:
         json.dumps({"reports": {"BrauerPeriodic": {"passed": True, "architectural_guarantees": [], "numerically_verified": []}}}),
         encoding="utf-8",
     )
-    md = render_from_dir(tmp_path)
+    md = _load_local_render_from_dir()(tmp_path)
     assert "Brauer Periodic Materials Benchmark v1" in md
     assert "`PASS`" in md

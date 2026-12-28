@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import sys
 from pathlib import Path
@@ -19,13 +20,20 @@ from brauer_equivariant import (
     energy_force_torque,
     sample_group_element,
 )
-from render_tables import render_from_dir
 from rigid_body_sim import (
     coupled_rigid_body_energy,
     generate_rigid_body_dataset,
     make_full_spd_inertias,
     rollout_rigid_bodies,
 )
+
+
+def _load_local_render_from_dir():
+    spec = importlib.util.spec_from_file_location("robotics_render_tables", _BENCH_DIR / "render_tables.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.render_from_dir
 
 
 def test_rigid_body_se3_chiral_and_gravity_subgroup_audit() -> None:
@@ -98,6 +106,6 @@ def test_robotics_v1_schema_and_renderer(tmp_path: Path) -> None:
         json.dumps({"reports": {"BrauerRigidBody": {"passed": True, "architectural_guarantees": [], "numerically_verified": []}}}),
         encoding="utf-8",
     )
-    md = render_from_dir(tmp_path)
+    md = _load_local_render_from_dir()(tmp_path)
     assert "Brauer Rigid-Body Robotics Benchmark v1" in md
     assert "`PASS`" in md

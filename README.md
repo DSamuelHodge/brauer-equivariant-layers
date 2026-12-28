@@ -237,7 +237,7 @@ Locally, install with `pip install -e ".[notebook]"` for matplotlib plots (and `
 
 **Reproducing the crown `Sp(2m)` results:** All headline tables in `TECHNICAL_NOTE.md` reproduce directly via `python examples/bench_sp_crown.py` (64D Moment-Lattice crown, `--include-ablations` for all 11 models), `python examples/bench_long_horizon_sp.py`, `python examples/bench_e3nn_comparison.py`, and `python examples/audit_precision_and_cost.py` (or their corresponding Colab GPU notebooks linked above). *(Note: Colab badges point to `main`; if a repo is private, authorize GitHub with "Include private repos" in Colab.)*
 
-The test suite (**235 tests**, including 1-to-1 errata tests in `tests/test_errata.py`, fusion/pruning/lazy-Gram tests in `tests/test_fusion_and_pruning.py`, `BrauerSympGNN` + implicit midpoint tests in `tests/test_hybrids.py`, 64D moment-lattice & `1e-11` fast-grad parity tests in `tests/test_sp_crown.py`, multi-prefix & `BrauerAlg O(3)`/`SO(3)` molecular tests in `tests/test_molecular_o3.py`, CUDA Graph `.grad`-lifetime/partial-batch/restart tests in `tests/test_stage3_validation.py`, Benchmark v1 schema & table-renderer tests in `tests/test_benchmark_v1_repro.py`, secondary benchmark exactness tests in `tests/test_secondary_benchmarks.py`, and CUDA Triton parity verified live on Tesla T4: `51/51`, plus fused FP64 CUDA `v3b` verified live on NVIDIA L4: `3.11e-14` / `9.77e-15` parity, `0.587–0.704 ms/step`) verifies:
+The test suite (**246 tests**, including 1-to-1 errata tests in `tests/test_errata.py`, fusion/pruning/lazy-Gram tests in `tests/test_fusion_and_pruning.py`, `BrauerSympGNN` + implicit midpoint tests in `tests/test_hybrids.py`, 64D moment-lattice & `1e-11` fast-grad parity tests in `tests/test_sp_crown.py`, multi-prefix & `BrauerAlg O(3)`/`SO(3)` molecular tests in `tests/test_molecular_o3.py`, CUDA Graph `.grad`-lifetime/partial-batch/restart tests in `tests/test_stage3_validation.py`, Benchmark v1 schema & table-renderer tests in `tests/test_benchmark_v1_repro.py`, shared physical-core tests in `tests/test_physical_core.py`, triclinic PBC / SW-Si tests in `tests/test_periodic_materials.py`, rigid-body `SE(3)` / Lie–Poisson tests in `tests/test_rigid_body.py`, secondary benchmark exactness tests in `tests/test_secondary_benchmarks.py`, and CUDA Triton parity verified live on Tesla T4: `51/51`, plus fused FP64 CUDA `v3b` verified live on NVIDIA L4: `3.11e-14` / `9.77e-15` parity, `0.587–0.704 ms/step`) verifies:
 - Diagram enumeration counts (double factorials, Bell/Stirling numbers, $(l+k)\backslash n$) and planarity.
 - All 4 worked examples from Appendices D & E down to exact cycle notation and $\le 3 \times 10^{-16}$ error.
 - Exhaustive dense-matrix parity across 30 `(group, n, k, l)` configurations (including edge cases $k=0, l=0, n=1, s=0, s=n$).
@@ -260,7 +260,7 @@ brauer-equivariant-layers/
 │   ├── layers.py        # EquivariantLinear, O/Sp/SO/S_n subclasses, SymplecticInvariantActivation, SymplecticChannelMixingActivation, EquivariantMLP
 │   ├── triton_kernels.py # Optional fused Triton kernels (automatic PyTorch CPU fallback)
 │   └── benchmarks.py    # Exact FLOPs, SOCostModel (bytes+launches) & wall-clock benchmarks
-├── tests/               # 235 pytest checks (incl. test_errata.py, test_sp_crown.py, test_molecular_o3.py, test_stage3_validation.py & test_benchmark_v1_repro.py)
+├── tests/               # 246 pytest checks (incl. test_physical_core.py, test_periodic_materials.py, test_rigid_body.py, test_benchmark_v1_repro.py)
 ├── examples/
 │   ├── demo_and_benchmark.py
 │   ├── train_comparison.py
@@ -280,7 +280,9 @@ brauer-equivariant-layers/
 │   ├── bench_sn_beyond_1wl.py    # 1-WL-blind regular graphs & ER subgraph counting
 │   └── baselines/symplectic.py
 ├── benchmarks/
-│   └── molecular_v1/             # Frozen Brauer Molecular Benchmark v1 (config, methodology, runner, renderer)
+│   ├── molecular_v1/             # Frozen Brauer Molecular Benchmark v1 (config, methodology, runner, renderer)
+│   ├── periodic_v1/              # Periodic Materials v1 (SW-Si empirical potential, triclinic PBC, GL_3(Z), Cauchy stress)
+│   └── robotics_v1/              # Rigid-Body Robotics v1 (SE(3), chiral SO(3), full SPD inertia, 2,000-step Lie-Poisson)
 ├── notebooks/
 │   ├── benchmarks.ipynb          # Interactive CPU/CUDA benchmark notebook with plots
 │   ├── training_comparison.ipynb # One-click Colab training vs Plain MLP notebook
