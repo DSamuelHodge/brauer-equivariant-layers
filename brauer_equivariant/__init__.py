@@ -22,7 +22,14 @@ from .basis import (
     safe_svd,
     standard_svd,
 )
-from .benchmarks import FlopsComparison, benchmark_diagram, compute_flops, get_device
+from .benchmarks import (
+    FlopsComparison,
+    SOCostModel,
+    benchmark_diagram,
+    compute_flops,
+    estimate_so_cost_model,
+    get_device,
+)
 from .dense import (
     build_equivariant_matrix,
     build_grood_matrix,
@@ -117,7 +124,9 @@ __all__ = [
     "EquivariantMLP",
     # Benchmarks
     "FlopsComparison",
+    "SOCostModel",
     "compute_flops",
+    "estimate_so_cost_model",
     "benchmark_diagram",
     "get_device",
 ]
