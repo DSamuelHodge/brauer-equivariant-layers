@@ -84,8 +84,11 @@ def test_orthogonal_algebraic_layer_arbitrary_prefix_equivariance() -> None:
 @pytest.mark.parametrize("n_hops,readout,chiral", [
     (1, "node", False),
     (1, "edge", False),
+    (1, "undirected_edge", False),
     (2, "edge", False),
+    (2, "undirected_edge", False),
     (1, "edge", True),
+    (1, "undirected_edge", True),
 ])
 def test_brauer_alg_md17_equivariance_and_chirality(n_hops: int, readout: str, chiral: bool) -> None:
     torch.manual_seed(29)
@@ -132,8 +135,11 @@ def test_brauer_pair_baseline_runs_with_multi_prefix() -> None:
 @pytest.mark.parametrize("n_hops,readout,chiral", [
     (1, "node", False),
     (1, "edge", False),
+    (1, "undirected_edge", False),
     (2, "edge", False),
+    (2, "undirected_edge", False),
     (1, "edge", True),
+    (1, "undirected_edge", True),
 ])
 def test_brauer_alg_fast_matches_reference_parity_and_double_backward(
     n_hops: int, readout: str, chiral: bool
@@ -171,12 +177,17 @@ def test_brauer_alg_fast_matches_reference_parity_and_double_backward(
             torch.testing.assert_close(pf.grad, pr.grad, atol=1e-11, rtol=1e-11, msg=f"grad mismatch on {n}")
 
 
-@pytest.mark.parametrize("chiral", [False, True])
-def test_brauer_alg_full_physical_and_group_invariants(chiral: bool) -> None:
+@pytest.mark.parametrize("readout,chiral", [
+    ("edge", False),
+    ("edge", True),
+    ("undirected_edge", False),
+    ("undirected_edge", True),
+])
+def test_brauer_alg_full_physical_and_group_invariants(readout: str, chiral: bool) -> None:
     torch.manual_seed(23)
     z_types = torch.tensor([6, 6, 8, 1, 1, 1, 1, 1, 1], dtype=torch.long)
     model = BrauerAlgMD17EnergyForce(
-        z_types, c_s=8, c_v=4, c_m=3, n_hops=1, readout="edge", chiral=chiral, hidden=16, impl="fast"
+        z_types, c_s=8, c_v=4, c_m=3, n_hops=1, readout=readout, chiral=chiral, hidden=16, impl="fast"
     ).double().eval()
     R = torch.randn(3, 9, 3, dtype=torch.float64) * 0.9
     R = R - R.mean(dim=1, keepdim=True)
