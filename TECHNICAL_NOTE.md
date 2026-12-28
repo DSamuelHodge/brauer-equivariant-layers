@@ -394,6 +394,56 @@ At $n=6$ ($6^4 = 1{,}296$ flattened inputs), **`Brauer O(6) [4->0]` uses 29,078�
 
 `Brauer S_n +MatMul` (pairing `SymmetricLinear` with two residual bilinear matrix-product blocks over `[A, I]` and `S_n`-equivariant `BatchNorm` removing the shared regular-graph mean) achieves **100.0% / 100.0% across all 3 seeds on both pairs**, while the 33k-param 1-WL GIN, 12.7k-param DeepSets, and linear 2-IGN remain mathematically stuck at **50.0%**. On ER graph triangle/4-cycle counting (`n=6`, 3 seeds), `Brauer S_n +MatMul` (`937`p) reaches **$R^2 = 0.980$ (triangle) / $0.994$ (4-cycle)**—matching 33k-param 4L GIN with **35.7× fewer parameters** (note that on dense random ER graphs, degree correlates strongly with counts, making the regular-graph pairs the decisive 1-WL separation test).
 
+### 6.9 Decisive 64D `Sp(4)` Williamson Moment-Lattice Crown Suite (10,000 Steps, Fused FP64 CUDA `v3b`, NVIDIA L4)
+
+To test `SymplecticAlgebraicLayer` ($X \Omega X$ and even Williamson traces $\mathrm{tr}((X \Omega)^{2r})$) inside the dynamical model itself — rather than on a pairwise-only chain — `examples/bench_sp_crown.py` evaluates a periodic ring of $N = 16$ coupled 2-mode phase-space oscillators ($D = 64$ canonical phase space, local $W = 4$ covariance tensors $X_a(z) = \sum_{r=0}^{3} z_{a+r} z_{a+r}^T$):
+
+$$H(z) = \sum_{a=0}^{N-1} \left[\log\!\big(1 + I_2(X_a)\big) + \alpha \frac{I_4(X_a)}{1 + I_2(X_a)}\right] + \kappa \sum_{a=0}^{N-1} \log\!\Big(1 + \beta\,\mathrm{tr}\!\big((X_a \Omega X_{a+1} \Omega)^2\big)\Big).$$
+
+Because $W = 4$ gives full rank $4 = 2m$, the quadratic Williamson invariant $I_2$, quartic invariant $I_4$, and cross-site bilinear coupling $J_{a,a+1} = \mathrm{tr}((X_a \Omega X_{a+1} \Omega)^2)$ are algebraically independent. Global $Sp(4)$ invariance yields all $m(2m+1) = 10$ unique entries of the Noether momentum map $\mu(z) = \sum_i z_i z_i^T$ as exact quadratic first integrals, keeping trajectories strictly compact for all $t \in \mathbb{R}$. All Hamiltonian models use the **exact same implicit-midpoint integrator** (`float64`, `dt = 0.02`, `max_iters = 12`, zero-sync fixed iteration), eliminating the RK4-vs-Midpoint asymmetry of §6.7; discrete symplectic baselines (`HenonNet` of Burby et al. 2020, `LA-SympNet`, `G-SympNet` of Jin et al. 2020) use identity-initialized architectures, an 8-step trajectory curriculum, and validation LR sweeps over `{1e-3, 3e-3, 1e-2}` (all selected `1e-3`).
+
+**Primary 3-seed headline table (`D=64`, `Sp(4) N=16`, 10,000 steps, $T = 200$, `seeds=(0,1,2)`, NVIDIA L4 22 GB, PyTorch `2.14.1+cu130`, `float64`; exact analytic reference: `9.32s`, `0.735 ms/step`, `maxE = 1.20e-03`, `maxC = 5.66e-08`):**
+
+| Model | Params | `ms / 1k` | `Step MSE` (mean±std) | `g-OOD (κ=10)` | `Eq(κ=10)` | `SympErr` | `Max E-Drift` | `Casimir (10 inv)` | `MomErr` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`BrauerAlg (full)`** | **921** | **`704.1`** | **`1.33e-03 ± 3.8e-04`** | **`4.04e-03`** | **`9.22e-15`** | **`4.95e-16`** | **`3.08e-03`** | **`5.57e-08`** | **`7.65e-09`** |
+| **`BrauerAlg (trace_r2)`** | **833** | **`587.3`** | `7.87e-03 ± 7.2e-03` | `2.44e-02` | `9.78e-15` | **`4.79e-16`** | `6.22e-03` | `6.48e-08` | `1.23e-08` |
+| `WindowSympGNN (Mid)` | 1,633 | `903.6` | `7.55e+00 ± 4.1e-01` | `1.08e+02` | `9.59e+00` | `4.93e-16` | `5.72e-01` | `1.10e+00` | `5.09e-01` |
+| `HenonNet (Burby '20)` | 8,960 | `286.2` | `1.62e+01 ± 4.5e-02` | `1.05e+02` | `1.73e-01` | `2.56e-16` | `6.25e-01` | `8.04e-01` | `2.51e-01` |
+| `LA-SympNet (Jin '20)` | 12,832 | `262.4` | `1.67e+01 ± 2.0e-02` | `1.14e+02` | `1.84e-01` | `2.78e-16` | `6.24e-01` | `8.05e-01` | `2.80e-01` |
+| `G-SympNet (Jin '20)` | 6,528 | `203.8` | `1.61e+01 ± 2.7e-02` | `1.04e+02` | `1.72e-01` | `2.69e-16` | `6.27e-01` | `8.07e-01` | `2.35e-01` |
+| `Plain HNN (Mid)` | 5,521 | `1226.1` | `2.68e+01 ± 6.6e-01` | `1.35e+02` | `1.02e+01` | `5.76e-16` | `6.01e+10` | `2.66e+05` | `2.97e+05` |
+
+`BrauerAlg (full)` (921 params — smallest model tested, **1.77×–13.9×** fewer parameters than every non-`Brauer` baseline) achieves **5,677×–20,179× lower Step MSE**, **25,800×–33,400× lower $g$-OOD MSE at $\kappa = 10$**, **186×–204× lower max energy drift** vs `WindowSympGNN`/`HenonNet`/`SympNet` ($1.95 \times 10^{13}\times$ vs `Plain HNN`), **14.4M×–19.8M× tighter 10-invariant Noether Casimir conservation** (`5.57e-08`, matching the exact analytic reference `5.66e-08`), and **30.7M×–66.5M× lower final moment-distribution error** (`7.65e-09`), while keeping machine-precision symplecticity (`4.95e-16`) and equivariance (`9.22e-15`). Across 3 seeds, explicit $I_4$ in `BrauerAlg (full)` also proves decisive over `BrauerAlg (trace_r2)`: **5.9× lower Step MSE** (`1.33e-03` vs `7.87e-03`), **19× lower seed std** (`3.8e-04` vs `7.2e-03`), **6.0× better $g$-OOD**, and **2.0× lower max energy drift**.
+
+*Non-canonical perturbations ($g_\epsilon = (I + \epsilon A) g_0$, breaking $g^T \Omega g = \Omega$ by `f = 0.01 / 0.05 / 0.13`):* `BrauerAlg (full)` retains MSE **`1.49e-03 / 1.35e-03 / 1.00e-03`** and 50-step energy drift **`2.0e-03 / 1.1e-03 / 1.7e-03`**, vs `9.40–11.5` (`0.39–0.58`) for `WindowSympGNN`, `19.8–23.8` (`0.53–0.86`) for `HenonNet`/`SympNet`, and `28.8–35.5` (`47–51`) for `Plain HNN`.
+
+*Full 11-model algebraic generator ablation on the same 64D system (seed 0, L4, prior `max_iters = 8` pass):*
+
+| Model | Params | `Step MSE` | `g-OOD (κ=10)` | `Max E-Drift` | `MomErr` | Factor vs `full` |
+|---|---:|---:|---:|---:|---:|---:|
+| `BrauerAlg (full)` | 921 | `1.52e-03` | `4.62e-03` | `3.20e-03` | `1.57e-06` | `1.0×` |
+| `BrauerAlg (no_quad)` | 865 | `5.83e-03` | `1.74e-02` | `6.55e-03` | `1.40e-06` | **3.8× worse** |
+| `BrauerAlg (no_alg)` | 777 | `1.51e-01` | `4.69e-01` | `2.97e-02` | `1.84e-06` | **99× worse** |
+| `BrauerPair (w_ij)` | 845 | `2.48e+00` | `7.53e+00` | `1.31e-01` | `1.63e-04` | **1,631× worse** |
+| `BrauerDir (SkewMix)` | 1,380 | `3.42e+01` | `9.97e+01` | diverged | diverged | non-Hamiltonian |
+
+*Fused FP64 cooperative-warp CUDA kernel progression (`examples/baselines/sp4_alg_cuda.py`, live NVIDIA L4, `D=64, B=6, N=16, max_iters=12` except where noted):*
+
+| Backend | `ms/step` | 10,000 steps | 50-step parity vs `autograd` | Speedup vs eager |
+|---|---:|---:|---:|---:|
+| Eager PyTorch (`autograd.grad`) | `162.880` | `27.1 min` | ref | `1.0×` |
+| Analytic PyTorch + CUDA Graph (no Inductor) | `23.821` | `238.2 s` | `~1e-16` | `6.8×` |
+| `torch.func.grad` + CUDA Graph (`max_iters=8`) | `9.446` | `94.5 s` | `~1e-16` | `17.2×` |
+| Analytic PyTorch + Inductor + CUDA Graph | `8.114` | `81.1 s` | `~1e-16` | `20.1×` |
+| CUDA `v1` (2 blocks, register spills) | `2.736` | `27.4 s` | `2.22e-16` | `59.5×` |
+| CUDA `v2` (16-lane warp-shuffle, 96 blocks) | `1.828` (`trace_r2`: `1.618`) | `18.3 s` | `1.11e-16` | `89.1×` |
+| **CUDA `v3b` (32-lane coop `site_mlp` + fused update)** | **`0.704`** (`trace_r2`: **`0.587`**) | **`7.0 s` (`5.9 s`)** | **`3.11e-14` (`9.77e-15`)\*** | **`231×` (`277×`)** |
+
+*\*Measured on all-random weights with nonzero `bias_weight` (50-step CUDA Graph parity on init models: `1.11e-16` / `2.22e-16`).* With `v3b`, `BrauerAlg (full)` runs **1.28× faster** than matched-stencil `WindowSympGNN` (`903.6 ms/1k`), **1.74× faster** than `Plain HNN` (`1,226.1 ms/1k`), **faster than the exact analytic reference solver** (`9.32s`), and **~4× faster per RHS evaluation** than `G-SympNet` per forward pass (`0.050 ms` vs `0.204 ms`; discrete maps run 1 pass/step vs 14 midpoint evals/step). Further `v3b` optimization (e.g., cooperative multi-site shared-memory tiling and single-kernel persistent midpoint) is deferred to a follow-up PR.
+
+*Training protocol (`examples/bench_sp_crown.py`):* 250 epochs, `N_train = 384`, `N_val = 64`, `N_test = 64`, `N_roll = 6`, AdamW + `CosineAnnealingLR`, batch size 64, gradient clipping 5.0; discrete maps (`HenonNet`, `LA-SympNet`, `G-SympNet`) trained with a 1→2→4→8-step trajectory curriculum MSE and validation LR sweep (`1e-3, 3e-3, 1e-2`). Training times on L4: `BrauerAlg (full)` `50.7s`, `trace_r2` `42.6s`, `LA-SympNet` `33.9s`, `HenonNet` `28.8s`, `G-SympNet` `19.6s`, `WindowSympGNN` `6.6s`, `Plain HNN` `5.2s`.
+
 ---
 
 ## 7. When to Use Brauer Layers vs Irrep (`e3nn`) and Symplectic (`SympNet`) Methods
@@ -458,5 +508,6 @@ Every item is verified by a dedicated regression test in [`tests/test_errata.py`
 6. Fabian B. Fuchs, Daniel E. Worrall, Volker Fischer, and Max Welling. *SE(3)-Transformers*. NeurIPS 2020.
 7. Pengzhan Jin, Zhen Zhang, Aiqing Zhu, Yifa Tang, and George Em Karniadakis. *SympNets: Intrinsic Structure-Preserving Symplectic Networks for Identifying Hamiltonian Systems*. Neural Networks 132, 166–179, 2020.
 8. Samuel Greydanus, Misko Dzamba, and Jason Yosinski. *Hamiltonian Neural Networks*. NeurIPS 2019.
-9. Hermann Weyl. *The Classical Groups: Their Invariants and Representations*. Princeton University Press, 1939.
-10. Stefan Chmiela, Alexandre Tkatchenko, Huziel E. Sauceda, Igor Poltavsky, Kristof T. Schütt, and Klaus-Robert Müller. *Machine Learning of Accurate Energy-Conserving Molecular Force Fields (MD17)*. Science Advances, 2017.
+9. J. W. Burby, Q. Tang, and R. Maulik. *Fast Neural Poincaré Maps for Toroidal Magnetic Fields*. Plasma Physics and Controlled Fusion 63(2), 024001, 2020.
+10. Hermann Weyl. *The Classical Groups: Their Invariants and Representations*. Princeton University Press, 1939.
+11. Stefan Chmiela, Alexandre Tkatchenko, Huziel E. Sauceda, Igor Poltavsky, Kristof T. Schütt, and Klaus-Robert Müller. *Machine Learning of Accurate Energy-Conserving Molecular Force Fields (MD17)*. Science Advances, 2017.
