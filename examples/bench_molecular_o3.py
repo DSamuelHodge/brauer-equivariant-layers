@@ -936,7 +936,7 @@ if HAS_E3NN:
             b, n_atoms, _ = R.shape
             rij = R[:, self.ej, :] - R[:, self.ei, :]
             r_len = rij.norm(dim=-1, keepdim=True).clamp(min=1e-6)
-            env = _apply_cutoff(r_len, self.rcut, self.cutoff_type)
+            env = _cosine_cutoff(r_len, self.rcut)
             rbf = torch.exp(-((r_len - self.rbf_centers) ** 2) * 2.0) * env
             sh = o3.spherical_harmonics(self.irreps_sh, rij, normalize=True, normalization="component")
 
