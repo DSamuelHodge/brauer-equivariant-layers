@@ -333,6 +333,8 @@ From `examples/audit_precision_and_cost.py`: squaring $G = M M^T$ degrades numer
 
 `BrauerSympGNN` (845 params — smallest Hamiltonian model tested) achieves **2,325× lower Step MSE** than `SympGNN` and **3,731× lower** than `LA-SympNet`, **698×–14,767× lower 2,000-step rollout MSE**, **1,562×–2,904× lower max energy drift**, exact $S_N \times Sp(4)$ equivariance (`2.33e-06`), and canonical symplecticity (`1.07e-06`–`5.00e-06`).
 
+*Training protocol (`examples/bench_long_horizon_sp.py`):* All models trained for 250 epochs on $N_{\mathrm{train}} = 160$ initial states with Adam and `CosineAnnealingLR` (`lr = 0.02` for `Brauer*`, `0.015` for `SympNet`/`SympGNN`/`HNN`/`MLP`), evaluated on $N_{\mathrm{test}} = 48$ held-out states and 12 implicit-midpoint reference trajectories ($dt = 0.05$, 2,000 steps). Discrete SympNets used a 1→2→4-step curriculum trajectory MSE loss (uniformly averaged over steps); Hamiltonian/ODE models minimized exact vector-field MSE. `SympGNN` (986p), `G-SympNet` (2,592p), `LA-SympNet` (3,344p), `Plain HNN` (2,557p), and `Plain MLP` (5,504p) all carry equal or larger parameter budgets than `BrauerSympGNN` (845p).
+
 **Order-$k=2$ `Sp(4)` algebraic generator ablation (Target: $X \Omega X / (1 + \sqrt{\lvert \mathrm{tr}((X \Omega)^2) \rvert})$, Tesla T4):**
 - `Gram-gate (k=2, C=1)` (5p): test MSE **`1.418e-01`** (cannot represent $X \Omega X$, Prop. 3c).
 - **`SymplecticAlgebraicLayer`** (47p): test MSE **`2.370e-09`** (**59.8M× lower MSE**, `EquivRMSE = 1.51e-05`). *(CPU: `9.065e-08`, `EquivRMSE = 4.12e-06`.)*
