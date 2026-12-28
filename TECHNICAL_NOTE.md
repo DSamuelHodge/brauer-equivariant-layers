@@ -574,16 +574,24 @@ Following the merge of PRs #16–#18 (`a0441ac`), Stage 3 (`examples/bench_stage
 - Checkpoint/restart (`Aspirin N=21, B=16, 6+6 steps`): **`max_param_err = 0.00e+00`**.
 - **Critical `.grad` buffer lifetime fix (`079dcb5`):** Always call `opt.zero_grad(set_to_none=False)` after CUDA Graph capture (`set_to_none=True` frees the `.grad` pointers baked into replay kernels); verified bitwise exact (`max_param_err = 0.00e+00`, `last_loss = 390.3289` vs `390.3289`) over 3 full epochs with pre-capture and partial batches.
 
-**5. Controlled `2 × 2` Ablation (`cutoff_type × edge_asinh`, Ethanol `1000/200, 60 ep, seeds=(0,1,2)`, T4):**
+**5. Controlled `2 × 2` Ablation (`cutoff_type × edge_asinh`, `1000/200, 60 ep, seeds=(0,1,2)`, T4):**
 
-| Configuration | E-MAE | F-MAE | gOOD F | `EqRMSE` | Tail `‖g‖` |
-|---|---:|---:|---:|---:|---:|
-| `cos, asinh=True` | `0.918 ± 0.102` | `2.474 ± 0.067` | `2.459 ± 0.056` | `5.44e-05` | `99.0` |
-| `cos, asinh=False` | `1.033 ± 0.166` | `2.458 ± 0.280` | `2.445 ± 0.270` | `5.66e-05` | `104.0` |
-| `poly C², asinh=True` | `0.921 ± 0.181` | `2.337 ± 0.265` | `2.317 ± 0.264` | **`5.23e-05`** | `98.8` |
-| `poly C², asinh=False` | **`0.917 ± 0.135`** | **`2.173 ± 0.167`** | **`2.165 ± 0.154`** | `5.80e-05` | **`78.3`** |
+| Molecule (`N`) | Configuration | Time/seed | E-MAE | F-MAE | gOOD F | `EqRMSE` | Tail `‖g‖` |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Ethanol (`9`) | `cos, asinh=True` | `14.1 s` | `0.918 ± 0.102` | `2.474 ± 0.067` | `2.459 ± 0.056` | `5.44e-05` | `99.0` |
+| Ethanol (`9`) | `cos, asinh=False` | `13.9 s` | `1.033 ± 0.166` | `2.458 ± 0.280` | `2.445 ± 0.270` | `5.66e-05` | `104.0` |
+| Ethanol (`9`) | `poly C², asinh=True` | `14.2 s` | `0.921 ± 0.181` | `2.337 ± 0.265` | `2.317 ± 0.264` | **`5.23e-05`** | `98.8` |
+| Ethanol (`9`) | `poly C², asinh=False` | `14.1 s` | **`0.917 ± 0.135`** | **`2.173 ± 0.167`** | **`2.165 ± 0.154`** | `5.80e-05` | **`78.3`** |
+| Uracil (`12`) | `cos, asinh=True` | `15.5 s` | `0.866 ± 0.054` | `3.108 ± 0.445` | `3.148 ± 0.456` | `9.34e-05` | `130.3` |
+| Uracil (`12`) | `cos, asinh=False` | `15.3 s` | **`0.817 ± 0.070`** | `3.229 ± 0.475` | `3.271 ± 0.486` | **`9.30e-05`** | `133.2` |
+| Uracil (`12`) | `poly C², asinh=True` | `15.6 s` | `0.829 ± 0.036` | `3.125 ± 0.366` | `3.163 ± 0.375` | `9.53e-05` | **`111.0`** |
+| Uracil (`12`) | `poly C², asinh=False` | `15.6 s` | `0.843 ± 0.065` | **`3.095 ± 0.458`** | **`3.128 ± 0.481`** | `9.88e-05` | `121.8` |
+| Salicylic (`16`) | `cos, asinh=True` | `18.1 s` | `1.113 ± 0.145` | **`3.289 ± 0.182`** | **`3.323 ± 0.203`** | **`8.98e-05`** | `101.0` |
+| Salicylic (`16`) | `cos, asinh=False` | `18.2 s` | `1.192 ± 0.187` | `3.742 ± 0.471` | `3.831 ± 0.511` | `9.19e-05` | `152.7` |
+| Salicylic (`16`) | `poly C², asinh=True` | `18.3 s` | `1.128 ± 0.123` | `3.544 ± 0.147` | `3.611 ± 0.138` | `9.30e-05` | **`92.0`** |
+| Salicylic (`16`) | `poly C², asinh=False` | `18.2 s` | **`1.043 ± 0.145`** | `3.555 ± 0.272` | `3.644 ± 0.250` | `9.19e-05` | `108.1` |
 
-Across both `60 ep` (above) and `120 ep` (§6.11), `poly C²` consistently outperforms `cosine` on force MAE, while `edge_asinh=True` wins on `120 ep` (`poly C²`) and lowers variance on `60 ep` (`cosine`). Both knobs therefore remain explicit architectural choices. *(Follow-up: complete the same `2 × 2` grid on Uracil and Salicylic when running on a fresh T4 session—the original Colab scratchpad disconnected before Uracil finished.)*
+*Key takeaway (3 molecules × 4 configs × 3 seeds = 36 runs):* `edge_asinh=True` reduces force-MAE seed variance and tail gradient norm in **5 of 6** `(molecule, cutoff)` pairs (e.g., Salicylic `cos`: `±0.182` vs `±0.471`, `‖g‖` `101.0` vs `152.7`; Uracil `poly`: `±0.366` vs `±0.458`, `‖g‖` `111.0` vs `121.8`), while `poly C² + asinh=True` delivers the lowest tail gradient norm on both Uracil (`111.0`) and Salicylic (`92.0`) and wins on Ethanol (`120 ep`, §6.11) and Aspirin (`60 ep`, above). However, no single corner dominates mean error on *every* molecule (`cos, asinh=True` edges `poly` on Salicylic forces `3.289` vs `3.544`), confirming that both `cutoff_type` and `edge_asinh` belong as explicit architectural choices.
 
 ---
 
