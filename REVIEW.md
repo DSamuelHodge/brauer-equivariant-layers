@@ -97,7 +97,7 @@ Appendix C treats `FACTOR`, `PERMUTE`, and all top-row copy/scatter operations a
 
 ## 4. Verification Summary (PyTorch Implementation)
 
-All claims and worked examples were implemented and verified on CPU with PyTorch 2.16.0 (`179/179` pytest tests passing; plus `51/51` CUDA Triton + fusion + hybrid + layer checks verified live on a Google Colab Tesla T4). Every erratum E1–E10 in Section 3.4 has a 1-to-1 regression test in [`tests/test_errata.py`](tests/test_errata.py); see [`TECHNICAL_NOTE.md`](TECHNICAL_NOTE.md) for Propositions 1–5, `BrauerSympGNN` 2,000-step `Sp(2m)` crown results, `e3nn 0.6.0` / `SympNet` comparisons, and fused Triton benchmarks.
+All claims and worked examples were implemented and verified on CPU with PyTorch 2.16.0 (`181/181` pytest tests passing; plus `51/51` CUDA Triton + fusion + hybrid + layer checks verified live on a Google Colab Tesla T4). Every erratum E1–E10 in Section 3.4 has a 1-to-1 regression test in [`tests/test_errata.py`](tests/test_errata.py); see [`TECHNICAL_NOTE.md`](TECHNICAL_NOTE.md) for Propositions 1–5, `BrauerSympGNN` 2,000-step `Sp(2m)` crown results, `e3nn 0.6.0` / `SympNet` comparisons, and fused Triton benchmarks.
 
 - **Exact worked examples reproduced:**
   - Appendix D.1 $O(n)$ $(5,5)$-Brauer: $\sigma_k=(1524)$, $\sigma_l=(1342)$, `max_err = 0.00e+00`
