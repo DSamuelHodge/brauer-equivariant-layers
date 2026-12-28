@@ -206,10 +206,11 @@ Or run either one-click interactive notebook in **Google Colab** (both auto-sele
 - **Training vs Plain MLP:** [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/DSamuelHodge/brauer-equivariant-layers/blob/main/notebooks/training_comparison.ipynb) — [notebooks/training_comparison.ipynb](notebooks/training_comparison.ipynb)
 - **Physics Benchmarks ($Sp(4)$ Hamiltonian & $SO(3)$ Chiral Forces):** [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/DSamuelHodge/brauer-equivariant-layers/blob/main/notebooks/physics_benchmarks.ipynb) — [notebooks/physics_benchmarks.ipynb](notebooks/physics_benchmarks.ipynb)
 - **Minimal Basis (`Safe-SVD` vs `SVD`), Sparse Top-Pairs & `torch.compile`:** [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/DSamuelHodge/brauer-equivariant-layers/blob/main/notebooks/basis_sparse_compile.ipynb) — [notebooks/basis_sparse_compile.ipynb](notebooks/basis_sparse_compile.ipynb)
+- **Fused Triton Kernels, `e3nn` (MD17 Ethanol) & T4 Scaling:** [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/DSamuelHodge/brauer-equivariant-layers/blob/main/notebooks/e3nn_triton_t4.ipynb) — [notebooks/e3nn_triton_t4.ipynb](notebooks/e3nn_triton_t4.ipynb)
 
 Locally, install with `pip install -e ".[notebook]"` for matplotlib plots. *(Note: if the repo is private, authorize GitHub with "Include private repos" in Colab.)*
 
-The test suite (**133 tests**) verifies:
+The test suite (**154 tests**, including 1-to-1 errata regression tests in `tests/test_errata.py` and CUDA Triton parity checks verified live on Tesla T4) verifies:
 - Diagram enumeration counts (double factorials, Bell/Stirling numbers, $(l+k)\backslash n$) and planarity.
 - All 4 worked examples from Appendices D & E down to exact cycle notation and $\le 3 \times 10^{-16}$ error.
 - Exhaustive dense-matrix parity across 30 `(group, n, k, l)` configurations (including edge cases $k=0, l=0, n=1, s=0, s=n$).
@@ -229,19 +230,25 @@ brauer-equivariant-layers/
 │   ├── dense.py         # Explicit dense builders E_beta, F_beta, H_alpha, E_pi (reference/naive)
 │   ├── algorithm.py     # PERMUTE, PLANAR-MULT, MATRIX-MULT, SparseTopPairOutput, CompiledDiagramPlan, einsum baseline
 │   ├── basis.py         # Safe-SVD vs SVD, analytical Gram, pivoted minimal-basis reduction
-│   ├── layers.py        # EquivariantLinear (with reduce_basis), O/Sp/SO/S_n subclasses, SymplecticInvariantActivation, EquivariantMLP
-│   └── benchmarks.py    # Exact FLOPs calculators & wall-clock benchmarks
-├── tests/               # 133 pytest checks
+│   ├── layers.py        # EquivariantLinear, O/Sp/SO/S_n subclasses, SymplecticInvariantActivation, SymplecticChannelMixingActivation, EquivariantMLP
+│   ├── triton_kernels.py # Optional fused Triton kernels (automatic PyTorch CPU fallback)
+│   └── benchmarks.py    # Exact FLOPs, SOCostModel (bytes+launches) & wall-clock benchmarks
+├── tests/               # 154 pytest checks (incl. test_errata.py & test_triton_fallback.py)
 ├── examples/
 │   ├── demo_and_benchmark.py
 │   ├── train_comparison.py
 │   ├── physics_benchmarks.py
-│   └── bench_direction2.py
+│   ├── bench_direction2.py
+│   ├── audit_precision_and_cost.py
+│   ├── symplectic_comparison.py  # vs LA-SympNet, G-SympNet, SympGNN, Plain HNN
+│   ├── bench_e3nn_comparison.py  # vs real e3nn (MD17 Ethanol DFT + break-even sweep)
+│   └── baselines/symplectic.py
 ├── notebooks/
 │   ├── benchmarks.ipynb          # Interactive CPU/CUDA benchmark notebook with plots
 │   ├── training_comparison.ipynb # One-click Colab training vs Plain MLP notebook
 │   ├── physics_benchmarks.ipynb  # One-click Colab Sp(4) HNN & SO(3) chiral force notebook
-│   └── basis_sparse_compile.ipynb # One-click Colab Safe-SVD, sparse outputs & torch.compile notebook
+│   ├── basis_sparse_compile.ipynb # One-click Colab Safe-SVD, sparse outputs & torch.compile notebook
+│   └── e3nn_triton_t4.ipynb      # One-click Colab Triton, e3nn (MD17 Ethanol) & T4 scaling notebook
 ├── pyproject.toml
 ├── REVIEW.md            # Technical review & errata for arXiv:2304.14165
 ├── TECHNICAL_NOTE.md    # Formal technical write-up (paper-writing-templates structure)
