@@ -764,3 +764,98 @@ class BrauerInvariantReadout(nn.Module):
         e_edge = torch.zeros(b_size, dtype=e_node.dtype, device=e_node.device)
         e_edge.index_add_(0, b_idx, e_val)
         return e_node + e_edge
+
+
+class BrauerPeriodicCrystalPotential(nn.Module):
+    """Exact ``O(3)`` (or chiral ``SO(3)``) periodic crystal potential with Cauchy stress.
+
+    Composes the shared ``BrauerCartesianInteraction`` and ``BrauerInvariantReadout``
+    over ``periodic_radius_graph`` (arbitrary triclinic cells, unimodular ``GL_3(Z)``
+    invariance, arbitrary periodic wrapping) and differentiates via
+    ``energy_force_stress`` to yield conservative forces ``F = -dE/dR`` and symmetric
+    Cauchy/virial stress ``sigma = (1 / |det(cell)|) dE/deps |_{eps=0}``.
+    """
+
+    def __init__(
+        self,
+        z_types: torch.Tensor,
+        *,
+        num_species: int = 119,
+        c_s: int = 16,
+        c_v: int = 6,
+        c_m: int = 4,
+        n_rbf: int = 12,
+        rcut: float = 4.2,
+        cutoff_type: str = "polynomial",
+        max_trace_order: int = 3,
+        n_hops: int = 1,
+        readout: str = "undirected_edge",
+        chiral: bool = False,
+        hidden: int = 32,
+        dropout: float = 0.0,
+        edge_asinh: bool = True,
+    ) -> None:
+        super().__init__()
+        self.register_buffer("z_types", z_types.long(), persistent=False)
+        self.rcut = float(rcut)
+        self.cutoff_type = cutoff_type
+        self.chiral = bool(chiral)
+        self.readout_mode = readout
+        self.interaction = BrauerCartesianInteraction(
+            num_species=num_species,
+            c_s=c_s,
+            c_v=c_v,
+            c_m=c_m,
+            c_w=0,
+            n_rbf=n_rbf,
+            rcut=rcut,
+            max_trace_order=max_trace_order,
+            n_hops=n_hops,
+            hidden=hidden,
+        )
+        self.readout = BrauerInvariantReadout(
+            node_inv_dim=self.interaction.node_inv_dim,
+            c_s=c_s,
+            c_v=c_v,
+            c_m=c_m,
+            c_w=0,
+            n_rbf=n_rbf,
+            readout=readout,
+            chiral=chiral,
+            edge_asinh=edge_asinh,
+            hidden=hidden,
+            dropout=dropout,
+        )
+
+    def energy(self, R: torch.Tensor, cell: torch.Tensor) -> torch.Tensor:
+        b_size, n_atoms, _ = R.shape
+        b_idx, src, dst, rij = periodic_radius_graph(R, cell, self.rcut)
+        if int(b_idx.numel()) == 0:
+            r_empty = torch.empty((0, 1), dtype=R.dtype, device=R.device)
+            u_empty = torch.empty((0, 3), dtype=R.dtype, device=R.device)
+            env_empty = torch.empty((0, 1), dtype=R.dtype, device=R.device)
+            s, v, x, xv, w, n_inv, rbf_e, u6_e = self.interaction(
+                self.z_types, b_idx, src, dst, r_empty, u_empty, env_empty,
+                batch_size=b_size, n_nodes=n_atoms,
+            )
+            e = self.readout(s, v, x, xv, w, n_inv, b_idx, src, dst, u_empty, u6_e, env_empty, rbf_e)
+            return e + (R * 0.0).sum() + (cell * 0.0).sum()
+
+        r_len = torch.sqrt((rij * rij).sum(dim=-1, keepdim=True) + 1e-18)
+        u = rij / r_len
+        env = apply_cutoff(r_len, self.rcut, self.cutoff_type)
+        s, v, x, xv, w, n_inv, rbf_e, u6_e = self.interaction(
+            self.z_types, b_idx, src, dst, r_len, u, env,
+            batch_size=b_size, n_nodes=n_atoms,
+        )
+        return self.readout(s, v, x, xv, w, n_inv, b_idx, src, dst, u, u6_e, env, rbf_e)
+
+    def forward(
+        self,
+        R: torch.Tensor,
+        cell: torch.Tensor,
+        *,
+        create_graph: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return energy_force_stress(self.energy, R, cell, create_graph=create_graph)
+

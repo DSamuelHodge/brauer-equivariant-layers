@@ -1,0 +1,140 @@
+{
+  "environment": {
+    "timestamp_utc": "2026-12-28T20:15:16.421630+00:00",
+    "git": {
+      "commit": "1f9605247e6a0352e64c4c4162327910cacc7ce4",
+      "short_commit": "1f96052",
+      "branch": "feat/periodic-materials-v1",
+      "dirty": true
+    },
+    "platform": "Windows-11-10.0.26300-SP0",
+    "python": "3.12.10",
+    "torch": "2.16.0+cpu",
+    "numpy": "2.5.5",
+    "has_e3nn": false,
+    "device": "cpu",
+    "cuda_available": false
+  },
+  "reports": {
+    "BrauerPeriodic (O3, poly C2, asinh)": {
+      "passed": true,
+      "expect_chiral": false,
+      "architectural_guarantees": [
+        {
+          "property": "SO(3) equivariance (E, F, stress)",
+          "max_err": 8.881784197001252e-16,
+          "details": {
+            "E": 8.881784197001252e-16,
+            "F": 5.494736610156536e-16,
+            "stress": 1.0354130747236567e-17
+          }
+        },
+        {
+          "property": "O(3) improper reflection (E, F, stress)",
+          "max_err": 8.881784197001252e-16,
+          "details": {
+            "E": 8.881784197001252e-16,
+            "F": 5.494736610156536e-16,
+            "stress": 1.0354130747236567e-17,
+            "chiral": false
+          }
+        },
+        {
+          "property": "T(3) translation invariance",
+          "max_err": 1.1102230246251565e-15,
+          "details": {
+            "E": 1.1102230246251565e-15,
+            "F": 8.560860353945543e-16,
+            "stress": 1.9488534050426942e-17
+          }
+        },
+        {
+          "property": "PBC wrapping f_i -> f_i + n_i",
+          "max_err": 9.207044848746904e-16,
+          "details": {
+            "E": 8.881784197001252e-16,
+            "F": 9.207044848746904e-16,
+            "stress": 6.2341624917916505e-18
+          }
+        },
+        {
+          "property": "GL_3(Z) unimodular basis invariance",
+          "max_err": 8.881784197001252e-16,
+          "details": {
+            "E": 8.881784197001252e-16,
+            "F": 6.74807432154978e-16,
+            "stress": 6.071532165918825e-18
+          }
+        },
+        {
+          "property": "Supercell 2x2x2 extensivity",
+          "max_err": 8.76902717106276e-16,
+          "details": {
+            "E_per_atom": 1.942890293094024e-16,
+            "F": 8.76902717106276e-16,
+            "stress": 1.1275702593849246e-17
+          }
+        },
+        {
+          "property": "Species-aware S_N permutation",
+          "max_err": 6.661338147750939e-16,
+          "details": {
+            "E": 6.661338147750939e-16,
+            "F": 5.39499001028787e-16,
+            "stress": 5.204170427930421e-18
+          }
+        },
+        {
+          "property": "Net force conservation sum_i F_i = 0",
+          "max_err": 4.7704895589362195e-17
+        },
+        {
+          "property": "Cauchy stress symmetry sigma = sigma^T",
+          "max_err": 0.0
+        }
+      ],
+      "numerically_verified": [
+        {
+          "property": "Central FD force check F == -dE/dR",
+          "max_err": 5.899233592940312e-10,
+          "atol": 1e-07
+        },
+        {
+          "property": "Central FD stress check sigma == (1/vol) dE/deps",
+          "max_err": 8.623622269835624e-12,
+          "atol": 1e-06
+        }
+      ],
+      "notes": [
+        "Global rigid-body torque sum_i R_i x F_i is NOT conserved under periodic wrapping; rotational invariance of E(Rg^T, Lg^T), sum_i F_i = 0, and sigma = sigma^T replace it in PBC."
+      ],
+      "tolerances": {
+        "o3_energy_atol": 1e-11,
+        "o3_force_atol": 1e-11,
+        "o3_stress_atol": 1e-11,
+        "translation_energy_atol": 1e-11,
+        "translation_force_atol": 1e-11,
+        "translation_stress_atol": 1e-11,
+        "wrap_energy_atol": 1e-11,
+        "wrap_force_atol": 1e-11,
+        "wrap_stress_atol": 1e-11,
+        "gl3z_energy_atol": 1e-11,
+        "gl3z_force_atol": 1e-11,
+        "gl3z_stress_atol": 1e-11,
+        "supercell_energy_per_atom_atol": 1e-11,
+        "supercell_force_atol": 1e-11,
+        "supercell_stress_atol": 1e-11,
+        "permutation_energy_atol": 1e-11,
+        "permutation_force_atol": 1e-11,
+        "permutation_stress_atol": 1e-11,
+        "total_force_conservation_atol": 1e-11,
+        "stress_symmetry_atol": 1e-12,
+        "central_fd_force_atol": 1e-07,
+        "central_fd_stress_atol": 1e-06,
+        "central_fd_eps": 1e-06,
+        "chiral_reflection_min_energy_diff": 1e-06
+      }
+    }
+  },
+  "all_passed": true
+}

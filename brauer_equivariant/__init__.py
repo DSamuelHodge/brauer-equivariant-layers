@@ -87,6 +87,7 @@ from .layers import (
 from .physical import (
     BrauerCartesianInteraction,
     BrauerInvariantReadout,
+    BrauerPeriodicCrystalPotential,
     apply_cutoff,
     cosine_cutoff,
     energy_force_stress,
@@ -203,6 +204,7 @@ __all__ = [
     "energy_force_torque",
     "BrauerCartesianInteraction",
     "BrauerInvariantReadout",
+    "BrauerPeriodicCrystalPotential",
     "CUDAGraphForceTrainer",
     "measure_single_step_memory",
     "audit_periodic_crystal",

@@ -1,0 +1,115 @@
+{
+  "benchmark_name": "Brauer Periodic Materials Benchmark v1",
+  "benchmark_id": "brauer-periodic-v1",
+  "schema_version": "1.0.0",
+  "dataset_classification": "empirical_interatomic_potential_not_dft",
+  "default_dataset": {
+    "name": "Stillinger-Weber (1985) Silicon (Si, Z=14)",
+    "source": "Offline exact float64 empirical potential (2-body + 3-body angular terms). NOT DFT validation.",
+    "unit_cell": "8-atom diamond cubic (a0 = 5.43095 A)",
+    "rcut_sw_angstrom": 3.77118,
+    "n_train": 120,
+    "n_test": 40,
+    "n_shear_gl3z_ood": 32,
+    "n_supercell_2x2x2_ood": 8,
+    "split_seed": 2026,
+    "train_test_perturbations": {
+      "strain_std": 0.025,
+      "shear_std": 0.015,
+      "disp_std_angstrom": 0.08
+    },
+    "shear_gl3z_ood_perturbations": {
+      "strain_std": 0.035,
+      "shear_std": 0.035,
+      "disp_std_angstrom": 0.09,
+      "unimodular_transform": "[[1,1,0],[0,1,1],[0,0,1]]"
+    },
+    "optional_external_loader": "--data-npz (no automatic download)"
+  },
+  "units": {
+    "position": "Angstrom",
+    "energy_mae": "eV/atom",
+    "force_mae": "eV/Angstrom",
+    "stress_mae": "eV/Angstrom^3"
+  },
+  "training": {
+    "epochs": 40,
+    "batch_size": 16,
+    "optimizer": "torch.optim.Adam",
+    "scheduler": "torch.optim.lr_scheduler.CosineAnnealingLR(T_max=40)",
+    "loss": "MSE(E_per_atom_norm) + force_weight * MSE(F_norm) + stress_weight * MSE(stress_norm)",
+    "force_weight": 10.0,
+    "stress_weight": 5.0,
+    "grad_clip_max_norm": 10.0,
+    "seeds": [0, 1, 2],
+    "rotation_eval_generator_seed": 77
+  },
+  "models": {
+    "brauer_periodic_poly_asinh": {
+      "display_name": "BrauerPeriodic (O3, poly C2, asinh)",
+      "class": "BrauerPeriodicCrystalPotential",
+      "lr": 0.01,
+      "kwargs": {
+        "num_species": 119,
+        "c_s": 16,
+        "c_v": 6,
+        "c_m": 4,
+        "n_rbf": 12,
+        "rcut": 4.2,
+        "cutoff_type": "polynomial",
+        "max_trace_order": 3,
+        "n_hops": 1,
+        "readout": "undirected_edge",
+        "chiral": false,
+        "hidden": 32,
+        "dropout": 0.0,
+        "edge_asinh": true
+      }
+    },
+    "e3nn_periodic_gate": {
+      "display_name": "e3nn-Gate Periodic (lmax=2, 2L)",
+      "class": "E3NNPeriodicGate",
+      "lr": 0.008,
+      "optional_dependency": "e3nn",
+      "kwargs": {
+        "hidden_s": 12,
+        "hidden_g": 4,
+        "n_rbf": 12,
+        "rcut": 4.2
+      }
+    },
+    "plain_pbc_mlp": {
+      "display_name": "Plain PBC-MLP (control)",
+      "class": "PlainPBCMLP",
+      "lr": 0.003,
+      "kwargs": {
+        "hidden": 64
+      }
+    }
+  },
+  "invariant_tolerances_float64": {
+    "o3_energy_atol": 1e-11,
+    "o3_force_atol": 1e-11,
+    "o3_stress_atol": 1e-11,
+    "translation_energy_atol": 1e-11,
+    "translation_force_atol": 1e-11,
+    "translation_stress_atol": 1e-11,
+    "wrap_energy_atol": 1e-11,
+    "wrap_force_atol": 1e-11,
+    "wrap_stress_atol": 1e-11,
+    "gl3z_energy_atol": 1e-11,
+    "gl3z_force_atol": 1e-11,
+    "gl3z_stress_atol": 1e-11,
+    "supercell_energy_per_atom_atol": 1e-11,
+    "supercell_force_atol": 1e-11,
+    "supercell_stress_atol": 1e-11,
+    "permutation_energy_atol": 1e-11,
+    "permutation_force_atol": 1e-11,
+    "permutation_stress_atol": 1e-11,
+    "total_force_conservation_atol": 1e-11,
+    "stress_symmetry_atol": 1e-12,
+    "central_fd_force_atol": 1e-7,
+    "central_fd_stress_atol": 1e-6,
+    "central_fd_eps": 1e-6
+  }
+}
