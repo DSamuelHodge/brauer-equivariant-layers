@@ -213,7 +213,7 @@ Locally, install with `pip install -e ".[notebook]"` for matplotlib plots.
 
 **Reproducing the crown `Sp(2m)` results:** All headline tables in `TECHNICAL_NOTE.md` reproduce directly via `python examples/bench_long_horizon_sp.py`, `python examples/bench_e3nn_comparison.py`, and `python examples/audit_precision_and_cost.py` (or their corresponding Colab T4 notebooks linked above). *(Note: Colab badges point to `main`; if a repo is private, authorize GitHub with "Include private repos" in Colab.)*
 
-The test suite (**179 tests**, including 1-to-1 errata tests in `tests/test_errata.py`, fusion/pruning/lazy-Gram tests in `tests/test_fusion_and_pruning.py`, `BrauerSympGNN` + implicit midpoint tests in `tests/test_hybrids.py`, and CUDA Triton parity verified live on Tesla T4: `51/51`) verifies:
+The test suite (**181 tests**, including 1-to-1 errata tests in `tests/test_errata.py`, fusion/pruning/lazy-Gram tests in `tests/test_fusion_and_pruning.py`, `BrauerSympGNN` + implicit midpoint tests in `tests/test_hybrids.py`, secondary benchmark exactness tests in `tests/test_secondary_benchmarks.py`, and CUDA Triton parity verified live on Tesla T4: `51/51`) verifies:
 - Diagram enumeration counts (double factorials, Bell/Stirling numbers, $(l+k)\backslash n$) and planarity.
 - All 4 worked examples from Appendices D & E down to exact cycle notation and $\le 3 \times 10^{-16}$ error.
 - Exhaustive dense-matrix parity across 30 `(group, n, k, l)` configurations (including edge cases $k=0, l=0, n=1, s=0, s=n$).
@@ -245,6 +245,9 @@ brauer-equivariant-layers/
 │   ├── audit_precision_and_cost.py
 │   ├── symplectic_comparison.py  # vs LA-SympNet, G-SympNet, SympGNN, Plain HNN
 │   ├── bench_e3nn_comparison.py  # vs real e3nn (MD17 Ethanol DFT + break-even sweep)
+│   ├── bench_long_horizon_sp.py  # 2,000-step Sp(2m) crown benchmark suite
+│   ├── bench_high_order_cartesian.py # Degree-4 O(n) polynomial invariants & rank-4 scaling
+│   ├── bench_sn_beyond_1wl.py    # 1-WL-blind regular graphs & ER subgraph counting
 │   └── baselines/symplectic.py
 ├── notebooks/
 │   ├── benchmarks.ipynb          # Interactive CPU/CUDA benchmark notebook with plots

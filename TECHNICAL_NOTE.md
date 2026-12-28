@@ -60,7 +60,7 @@ Every mathematical claim is tagged **Proved**, **Cited**, **Numerical**, or **Op
 
 | ID | Claim | Status | Location |
 |---|---|---|---|
-| C1 | Algorithm 1 correctness for $O(n), Sp(2m), SO(n), S_n$ | Cited (`arXiv:2304.14165`) + Numerical (`179/179` tests) | §2, §6.1 |
+| C1 | Algorithm 1 correctness for $O(n), Sp(2m), SO(n), S_n$ | Cited (`arXiv:2304.14165`) + Numerical (`181/181` tests) | §2, §6.1 |
 | D1 | Diagrammatic execution hygiene (4 preserved invariants) | Definition | §3 |
 | P1 | $Sp(2m)$ pair ordering $r_p < u_p$ and `signed_cap` loop/snake signs | **Proved** | §4.1 |
 | P2 | $SO(n)$ $\chi$/$B$ commutation and exact multiplication crossover | **Proved** | §4.2 |
@@ -76,7 +76,8 @@ Every mathematical claim is tagged **Proved**, **Cited**, **Numerical**, or **Op
 | N3 | Tesla T4 fused Triton 3.8.0 (`O(n)` & `Sp(2m) (2,2)`, `k=1` Gram fwd+bwd) | **Numerical** (CUDA T4) | §6.5 |
 | N4 | Head-to-head `e3nn 0.6.0` (MD17 Ethanol DFT + scaling) & `SympNet`/`SympGNN` | **Numerical** (CPU + T4) | §6.3, §6.6 |
 | N5 | Multi-seed 2,000-step `Sp(4)` 32D `BrauerSympGNN` crown suite, `k=2` ablation & fusion | **Numerical** (CPU + T4) | §6.7 |
-| O1 | Rank-4/6 Cartesian & $S_n$ beyond-1-WL suites, higher-order ($k \ge 3$) Triton kernels, $n > 9$ $SO(n)$ $\chi$ | **Open** | §8 |
+| N6 | High-order Cartesian degree-4 `O(n)` (`n=3,4,6`) & `S_n` beyond-1-WL suites | **Numerical** (CPU) | §6.8 |
+| O1 | Higher-order ($k \ge 3$) Triton kernels, `n > 9` $SO(n)$ $\chi$, 64D/Sp(6) T4 runs | **Open** | §8 |
 
 ---
 
@@ -208,7 +209,7 @@ All CPU results used PyTorch `2.16.0+cpu`; all GPU results were executed live vi
 
 ### 6.1 Exactness and Test Suite
 
-The full test suite passes **179/179 checks** locally on CPU (plus **51/51** CUDA Triton + fusion + hybrid + layer checks on Tesla T4), covering all 4 worked examples from `arXiv:2304.14165` Appendices D & E ($\le 8.88 \times 10^{-16}$), 30 exhaustive `(group, n, k, l)` dense-parity configs, loop/snake identities for both `signed_cap` modes, random-element equivariance (`atol=1e-10`), `SO(3)` anti-equivariance, `SymplecticInvariantActivation` & `SymplecticChannelMixingActivation` equivariance + ray-invariance counterexample + `C=1, k=1` rigidity, all 10 Appendix A errata tests (`tests/test_errata.py`), analytical Gram parity, `Safe-SVD` backward safety + `gradcheck`, `SparseTopPairOutput`, and Triton CUDA parity.
+The full test suite passes **181/181 checks** locally on CPU (plus **51/51** CUDA Triton + fusion + hybrid + layer checks on Tesla T4), covering all 4 worked examples from `arXiv:2304.14165` Appendices D & E ($\le 8.88 \times 10^{-16}$), 30 exhaustive `(group, n, k, l)` dense-parity configs, loop/snake identities for both `signed_cap` modes, random-element equivariance (`atol=1e-10`), `SO(3)` anti-equivariance, `SymplecticInvariantActivation` & `SymplecticChannelMixingActivation` equivariance + ray-invariance counterexample + `C=1, k=1` rigidity, all 10 Appendix A errata tests (`tests/test_errata.py`), analytical Gram parity, `Safe-SVD` backward safety + `gradcheck`, `SparseTopPairOutput`, and Triton CUDA parity.
 
 ### 6.2 Single-Diagram Scaling (CPU vs Tesla T4 — Closes Prior `O1`) and Refined `SO(n)` Cost Model
 
@@ -354,6 +355,44 @@ From `examples/audit_precision_and_cost.py`: squaring $G = M M^T$ degrades numer
 - `Sp(8) (2,2)`: Eager `0.688 ms`, Dense `1.420 ms`, **TritonSp `0.499 ms` (`1.38×` vs eager, `2.84×` vs dense)**.
 - `Sp(12) (2,2)`: Eager `0.715 ms`, Dense `1.552 ms`, TritonSp `0.738 ms` (`0.97×` vs eager, `2.10×` vs dense).
 - **`Sp(16) k=1 Gram fwd+bwd (B=32, C=8)`**: PyTorch `1.1008 ms` → **Triton `0.5837 ms` (`1.89×` faster in training!)**.
+
+### 6.8 Secondary Crown Suites: High-Order Cartesian `O(n)` Rank-4 & `S_n` Beyond-1-WL
+
+**High-order Cartesian degree-4 `O(n)` polynomial invariant regression** (`examples/bench_high_order_cartesian.py`, `seeds=(0,1,2)`, CPU, no CG change of basis):
+
+| $n$ | Task | Model | Params | Time (s) | ID MSE | $g$-OOD MSE | EquivRMSE |
+|---:|---|---|---:|---:|---:|---:|---:|
+| 3 | linear | **`Brauer O(3) [4->0]`** | **3** | 0.26 | **`1.12e-10`** | **`1.14e-10`** | **`5.41e-07`** |
+| 3 | linear | `Plain MLP` | 9,473 | 0.41 | `4.97e-02` | `5.01e-02` | `1.96e-01` |
+| 3 | nonlinear | **`Brauer O(3) + norm`** | **129** | 0.69 | **`3.95e-04`** | **`3.95e-04`** | **`1.19e-07`** |
+| 3 | nonlinear | `Plain MLP` | 9,473 | 0.46 | `2.84e-03` | `3.09e-03` | `5.30e-02` |
+| 4 | linear | **`Brauer O(4) [4->0]`** | **3** | 0.25 | **`8.02e-12`** | **`7.18e-12`** | **`4.17e-07`** |
+| 4 | linear | `Plain MLP` | 20,673 | 0.48 | `2.02e+00` | `1.71e+00` | `1.52e+00` |
+| 4 | nonlinear | **`Brauer O(4) + norm`** | **129** | 0.62 | **`1.19e-04`** | **`1.19e-04`** | **`8.26e-08`** |
+| 4 | nonlinear | `Plain MLP` | 20,673 | 0.48 | `7.82e-02` | `6.38e-02` | `2.99e-01` |
+| 6 | linear | **`Brauer O(6) [4->0]`** | **3** | 0.24 | **`1.96e-11`** | **`2.25e-11`** | **`6.15e-07`** |
+| 6 | linear | `Plain MLP` | **87,233** | 0.63 | `2.95e+00` | `3.72e+00` | `9.33e-01` |
+| 6 | nonlinear | **`Brauer O(6) + norm`** | **129** | 0.62 | **`2.67e-05`** | **`2.67e-05`** | **`9.55e-08`** |
+| 6 | nonlinear | `Plain MLP` | 87,233 | 0.74 | `6.01e-02` | `7.48e-02` | `1.28e-01` |
+
+At $n=6$ ($6^4 = 1{,}296$ flattened inputs), **`Brauer O(6) [4->0]` uses 29,078× fewer parameters** than `Plain MLP` (`3` vs `87,233`) with **$1.65 \times 10^{11}\times$ lower $g$-OOD MSE** (`2.25e-11` vs `3.72`). On rank-4 → rank-4 `O(n)` operators, `Safe-SVD` reduces `O(2) (4,4)` `105 -> 35` (**2.81×** vs full, **4.19×** vs dense) and `O(3) (4,4)` `105 -> 91` (**1.19×** vs full, **4.65×** vs dense).
+
+**Higher-order $S_n$ beyond 1-WL** (`examples/bench_sn_beyond_1wl.py`, CPU, random $S_6$ node relabelings):
+
+| Pair (1-WL-blind) | Model | Params | TrainAcc | PermOOD Acc | EquivRMSE |
+|---|---|---:|---:|---:|---:|
+| $C_6$ vs $K_3 \sqcup K_3$ (2-reg) | **`Brauer S_n +MatMul`** (`hidden=6`, 3 seeds) | **949** | **100.0%** | **100.0%** | **`4.0e-06`–`1.3e-05`** |
+| $C_6$ vs $K_3 \sqcup K_3$ (2-reg) | `Brauer S_n 2-IGN` (linear+SiLU) | 357 | 50.0% | 50.0% | `0.00e+00` |
+| $C_6$ vs $K_3 \sqcup K_3$ (2-reg) | `4L 1-WL GIN (h=64)` | 33,477 | 50.0% | 50.0% | `0.00e+00` |
+| $C_6$ vs $K_3 \sqcup K_3$ (2-reg) | `DeepSets (h=64)` | 12,673 | 50.0% | 50.0% | `0.00e+00` |
+| $C_6$ vs $K_3 \sqcup K_3$ (2-reg) | `Plain MLP` | 6,593 | 100.0% | 86.3% | `2.64e+01` |
+| $K_{3,3}$ vs Prism (3-reg) | **`Brauer S_n +MatMul`** (`hidden=6`, 3 seeds) | **949** | **100.0%** | **100.0%** | **`2.4e-06`–`8.2e-06`** |
+| $K_{3,3}$ vs Prism (3-reg) | `Brauer S_n 2-IGN` (linear+SiLU) | 357 | 50.0% | 50.0% | `0.00e+00` |
+| $K_{3,3}$ vs Prism (3-reg) | `4L 1-WL GIN (h=64)` | 33,477 | 50.0% | 50.0% | `0.00e+00` |
+| $K_{3,3}$ vs Prism (3-reg) | `DeepSets (h=64)` | 12,673 | 50.0% | 50.0% | `0.00e+00` |
+| $K_{3,3}$ vs Prism (3-reg) | `Plain MLP` | 6,593 | 100.0% | 91.3% | `1.49e+01` |
+
+`Brauer S_n +MatMul` (pairing `SymmetricLinear` with two residual bilinear matrix-product blocks over `[A, I]` and `S_n`-equivariant `BatchNorm` removing the shared regular-graph mean) achieves **100.0% / 100.0% across all 3 seeds on both pairs**, while the 33k-param 1-WL GIN, 12.7k-param DeepSets, and linear 2-IGN remain mathematically stuck at **50.0%**. On ER graph triangle/4-cycle counting (`n=6`, 3 seeds), `Brauer S_n +MatMul` (`937`p) reaches **$R^2 = 0.980$ (triangle) / $0.994$ (4-cycle)**—matching 33k-param 4L GIN with **35.7× fewer parameters** (note that on dense random ER graphs, degree correlates strongly with counts, making the regular-graph pairs the decisive 1-WL separation test).
 
 ---
 
