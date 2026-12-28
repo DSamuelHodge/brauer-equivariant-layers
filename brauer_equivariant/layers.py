@@ -152,34 +152,41 @@ class EquivariantLinear(nn.Module):
         if self.bias_weight is not None:
             nn.init.zeros_(self.bias_weight)
 
+    def _cached_form_22(self, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+        key = (device, dtype)
+        cache = self.__dict__.setdefault("_form_22_cache", {})
+        mat = cache.get(key)
+        if mat is None:
+            if self._fast_22_mode == "O":
+                mat = torch.eye(self.n, device=device, dtype=dtype)
+            else:
+                from .groups import symplectic_form
+
+                mat = symplectic_form(self.n, device=device, dtype=dtype)
+            cache[key] = mat
+        return mat
+
     def _forward_fast_22(self, x: torch.Tensor) -> torch.Tensor:
-        """Exact closed-form O(n)/Sp(2m) (2,2) Brauer linear map (zero diagram-plan loops).
+        """Exact closed-form O(n)/Sp(2m) (2,2) Brauer linear map via 2D BLAS ``F.linear``.
 
         Supports arbitrary leading batch dims ``(*prefix, C_in, n, n)``, full autograd
-        (including ``create_graph=True``), ``signed_cap``, and ``torch.compile``.
+        (including ``create_graph=True``), ``signed_cap``, and ``torch.compile`` with
+        zero diagram-plan loops and zero broadcasted ``bmm`` overhead.
         """
-        prefix_shape = x.shape[: x.ndim - 3]
-        n = self.n
         w = self.weight  # (C_out, C_in, 3): [cap-cup, id, swap]
-        spatial = n * n
-        x_flat = x.reshape(-1, self.in_channels, spatial)
-        xt_flat = x.transpose(-2, -1).reshape(x_flat.shape)
-        out = torch.matmul(w[:, :, 1], x_flat) + torch.matmul(w[:, :, 2], xt_flat)
+        x_ch = x.movedim(-3, -1)  # (*prefix, n, n, C_in)
+        xt_ch = x.transpose(-2, -1).movedim(-3, -1)
+        out_ch = torch.nn.functional.linear(x_ch, w[:, :, 1]) + torch.nn.functional.linear(xt_ch, w[:, :, 2])
+        form = self._cached_form_22(x.device, x.dtype)
         if self._fast_22_mode == "O":
-            tr = x.diagonal(dim1=-2, dim2=-1).sum(dim=-1).reshape(x_flat.shape[0], self.in_channels)
-            cc_coef = torch.matmul(tr, w[:, :, 0].T)
-            eye = torch.eye(n, device=x.device, dtype=x.dtype).reshape(1, 1, spatial)
-            out = out + cc_coef.unsqueeze(-1) * eye
+            tr = x.diagonal(dim1=-2, dim2=-1).sum(dim=-1)  # (*prefix, C_in)
         else:
-            from .groups import symplectic_form
-
-            omega = symplectic_form(n, device=x.device, dtype=x.dtype)
-            tr = (x * omega).sum(dim=(-2, -1)).reshape(x_flat.shape[0], self.in_channels)
+            tr = (x * form).sum(dim=(-2, -1))
             if self.signed_cap:
                 tr = -tr
-            cc_coef = torch.matmul(tr, w[:, :, 0].T)
-            out = out + cc_coef.unsqueeze(-1) * omega.reshape(1, 1, spatial)
-        return out.reshape(*prefix_shape, self.out_channels, n, n)
+        cc = torch.nn.functional.linear(tr, w[:, :, 0])  # (*prefix, C_out)
+        out = out_ch.movedim(-1, -3) + cc.unsqueeze(-1).unsqueeze(-1) * form
+        return out
 
     def _forward_algorithm1(self, x: torch.Tensor) -> torch.Tensor:
         """Apply all diagram basis elements using Pearce-Crump's Algorithm 1."""
