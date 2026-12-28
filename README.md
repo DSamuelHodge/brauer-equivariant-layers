@@ -207,10 +207,13 @@ Or run either one-click interactive notebook in **Google Colab** (both auto-sele
 - **Physics Benchmarks ($Sp(4)$ Hamiltonian & $SO(3)$ Chiral Forces):** [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/DSamuelHodge/brauer-equivariant-layers/blob/main/notebooks/physics_benchmarks.ipynb) — [notebooks/physics_benchmarks.ipynb](notebooks/physics_benchmarks.ipynb)
 - **Minimal Basis (`Safe-SVD` vs `SVD`), Sparse Top-Pairs & `torch.compile`:** [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/DSamuelHodge/brauer-equivariant-layers/blob/main/notebooks/basis_sparse_compile.ipynb) — [notebooks/basis_sparse_compile.ipynb](notebooks/basis_sparse_compile.ipynb)
 - **Fused Triton Kernels, `e3nn` (MD17 Ethanol) & T4 Scaling:** [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/DSamuelHodge/brauer-equivariant-layers/blob/main/notebooks/e3nn_triton_t4.ipynb) — [notebooks/e3nn_triton_t4.ipynb](notebooks/e3nn_triton_t4.ipynb)
+- **Crown `Sp(2m)` Benchmarks (2,000-step, `k=2` Ablation, Fusion & `Sp(2m)` Triton):** [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/DSamuelHodge/brauer-equivariant-layers/blob/main/notebooks/crown_benchmarks_t4.ipynb) — [notebooks/crown_benchmarks_t4.ipynb](notebooks/crown_benchmarks_t4.ipynb)
 
-Locally, install with `pip install -e ".[notebook]"` for matplotlib plots. *(Note: if the repo is private, authorize GitHub with "Include private repos" in Colab.)*
+Locally, install with `pip install -e ".[notebook]"` for matplotlib plots.
 
-The test suite (**154 tests**, including 1-to-1 errata regression tests in `tests/test_errata.py` and CUDA Triton parity checks verified live on Tesla T4) verifies:
+**Reproducing the crown `Sp(2m)` results:** All headline tables in `TECHNICAL_NOTE.md` reproduce directly via `python examples/bench_long_horizon_sp.py`, `python examples/bench_e3nn_comparison.py`, and `python examples/audit_precision_and_cost.py` (or their corresponding Colab T4 notebooks linked above). *(Note: Colab badges point to `main`; if a repo is private, authorize GitHub with "Include private repos" in Colab.)*
+
+The test suite (**179 tests**, including 1-to-1 errata tests in `tests/test_errata.py`, fusion/pruning/lazy-Gram tests in `tests/test_fusion_and_pruning.py`, `BrauerSympGNN` + implicit midpoint tests in `tests/test_hybrids.py`, and CUDA Triton parity verified live on Tesla T4: `51/51`) verifies:
 - Diagram enumeration counts (double factorials, Bell/Stirling numbers, $(l+k)\backslash n$) and planarity.
 - All 4 worked examples from Appendices D & E down to exact cycle notation and $\le 3 \times 10^{-16}$ error.
 - Exhaustive dense-matrix parity across 30 `(group, n, k, l)` configurations (including edge cases $k=0, l=0, n=1, s=0, s=n$).
