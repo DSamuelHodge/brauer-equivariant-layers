@@ -257,11 +257,12 @@ def _train_eval_model(
             model, opt, force_weight=force_weight, grad_clip=grad_clip, use_cuda_graph=use_cuda_graph
         )
 
-        # Warmup capture outside training clock if using CUDA Graph
+        # Warmup capture outside training clock if using CUDA Graph.
+        # CRITICAL: never call zero_grad(set_to_none=True) after capture — that frees
+        # the .grad buffers whose pointers are baked into the CUDA Graph replay kernels!
         if use_cuda_graph and device.type == "cuda":
             trainer._capture(R_tr[:batch_size], E_tr[:batch_size], F_tr[:batch_size])
-            # Reset weights/opt to exact initial state after warmup? No, warmup never called opt.step()!
-            model.zero_grad(set_to_none=True)
+            opt.zero_grad(set_to_none=False)
 
         t0 = time.perf_counter()
         model.train()
