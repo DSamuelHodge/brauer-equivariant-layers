@@ -28,6 +28,11 @@ from .fusion import (
     fuse_equivariant_layers,
     prune_diagrams_for_symmetry,
 )
+from .audit import (
+    audit_periodic_crystal,
+    audit_rigid_body,
+    format_audit_markdown,
+)
 from .benchmarks import (
     FlopsComparison,
     SOCostModel,
@@ -78,6 +83,26 @@ from .layers import (
     SymplecticChannelMixingActivation,
     SymplecticInvariantActivation,
     SymplecticLinear,
+)
+from .physical import (
+    BrauerCartesianInteraction,
+    BrauerInvariantReadout,
+    apply_cutoff,
+    cosine_cutoff,
+    energy_force_stress,
+    energy_force_torque,
+    mat3x3_from_sym6,
+    periodic_radius_graph,
+    polynomial_cutoff,
+    so3_exp,
+    so3_hat,
+    so3_vee,
+    sym6_from_3x3,
+    u6_from_u,
+)
+from .training import (
+    CUDAGraphForceTrainer,
+    measure_single_step_memory,
 )
 from .triton_kernels import (
     compile_fused_plan,
@@ -163,4 +188,24 @@ __all__ = [
     "triton_brauer_o_2_2",
     "triton_brauer_sp_2_2",
     "compile_fused_plan",
+    # Reusable Cartesian physical backbone, training & guarantee audit
+    "cosine_cutoff",
+    "polynomial_cutoff",
+    "apply_cutoff",
+    "u6_from_u",
+    "sym6_from_3x3",
+    "mat3x3_from_sym6",
+    "periodic_radius_graph",
+    "energy_force_stress",
+    "so3_hat",
+    "so3_vee",
+    "so3_exp",
+    "energy_force_torque",
+    "BrauerCartesianInteraction",
+    "BrauerInvariantReadout",
+    "CUDAGraphForceTrainer",
+    "measure_single_step_memory",
+    "audit_periodic_crystal",
+    "audit_rigid_body",
+    "format_audit_markdown",
 ]
