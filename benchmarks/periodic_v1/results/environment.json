@@ -1,0 +1,16 @@
+{
+  "timestamp_utc": "2026-12-28T20:15:16.421630+00:00",
+  "git": {
+    "commit": "1f9605247e6a0352e64c4c4162327910cacc7ce4",
+    "short_commit": "1f96052",
+    "branch": "feat/periodic-materials-v1",
+    "dirty": true
+  },
+  "platform": "Windows-11-10.0.26300-SP0",
+  "python": "3.12.10",
+  "torch": "2.16.0+cpu",
+  "numpy": "2.5.5",
+  "has_e3nn": false,
+  "device": "cpu",
+  "cuda_available": false
+}
