@@ -11,6 +11,7 @@ Frozen, reproducibility-focused release for the four-molecule, three-seed MD17 e
 | [`run_benchmark.py`](run_benchmark.py) | Clean-checkout runner writing environment, invariant/parity JSON, split indices + `.npz` SHA-256, per-seed metrics, and optional compressed test-set predictions |
 | [`render_tables.py`](render_tables.py) | Deterministic Markdown table generator reading directly from `results/` JSON files |
 | [`results/invariants_and_parity_cpu.json`](results/invariants_and_parity_cpu.json) | Verified CPU `float64` invariant & gradient-parity audit produced directly by `run_benchmark.py --invariants-only` |
+| [`results/stage3_robustness_t4.json`](results/stage3_robustness_t4.json) | Verified Tesla T4 (`PyTorch 2.14.1+cu130`) neighbor-list & CUDA Graph robustness output (Suites 3 & 4) |
 
 ## Reproduce from a Clean Checkout
 
@@ -35,6 +36,6 @@ python benchmarks/molecular_v1/render_tables.py --results-dir benchmarks/molecul
 
 ## Artifact Status
 
-- **Verified & committed here:** Frozen `config.json`, `METHODOLOGY.md`, reproducible scripts (`run_benchmark.py`, `render_tables.py`), and CPU `float64` invariant & gradient-parity JSON (`results/invariants_and_parity_cpu.json`).
+- **Verified & committed here:** Frozen `config.json`, `METHODOLOGY.md`, reproducible scripts (`run_benchmark.py`, `render_tables.py`), CPU `float64` invariant & gradient-parity JSON (`results/invariants_and_parity_cpu.json`), and Tesla T4 Suite 3/4 robustness output (`results/stage3_robustness_t4.json`).
 - **Reference aggregate T4 results:** Reported in [`TECHNICAL_NOTE.md` §6.12](../../TECHNICAL_NOTE.md) (Tesla T4, PyTorch `2.14.1+cu130`, `e3nn 0.6.0`).
 - **Per-seed T4 prediction archives (`results/predictions/*.npz`) and per-seed metric JSONs (`results/metrics/*.json`):** Generated directly by running step 2 above on a CUDA host (intentionally **not** fabricated or backfilled from aggregate tables).

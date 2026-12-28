@@ -75,7 +75,8 @@ When using `CUDAGraphForceTrainer` with `use_cuda_graph=True`:
 2. **Dynamic shapes:** Changing `(device, dtype, R.shape)` automatically triggers a safe graph recapture.
 3. **Partial batches:** Pass `is_partial=True` on trailing partial batches to route them through eager execution without thrashing the captured primary-batch graph.
 4. **Checkpoint/restart:** Standard `model.state_dict()` / `optimizer.state_dict()` checkpoints are supported; a fresh `CUDAGraphForceTrainer` recaptures cleanly on the first resumed batch.
-5. **Permanent regression test:** `tests/test_stage3_validation.py::test_trainer_partial_batch_and_checkpoint_restart_parity` asserts partial-batch parity, checkpoint/restart parity, and invariant `p.grad.data_ptr()` addresses across `opt.zero_grad(set_to_none=False)`.
+5. **Cross-stream `AccumulateGrad` warning:** On PyTorch `2.14.1+cu130` (Tesla T4), capturing on a dedicated side stream after eager steps can emit a `UserWarning` about an `AccumulateGrad` stream mismatch. Verified outputs in [`results/stage3_robustness_t4.json`](results/stage3_robustness_t4.json) maintain `loss_err = 0.00e+00` and `param_err = 0.00e+00` (`7.45e-09` at `B=16`); no speculative refactor is applied in frozen v1.
+6. **Permanent regression test:** `tests/test_stage3_validation.py::test_trainer_partial_batch_and_checkpoint_restart_parity` asserts partial-batch parity, checkpoint/restart parity, and invariant `p.grad.data_ptr()` addresses across `opt.zero_grad(set_to_none=False)`.
 
 ---
 
