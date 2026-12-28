@@ -884,9 +884,9 @@ if HAS_E3NN:
                 Rr = R if R.requires_grad else R.detach().requires_grad_(True)
                 E = self.energy(Rr)
                 g = torch.autograd.grad(
-                E.sum(), Rr, create_graph=create_graph, retain_graph=create_graph, allow_unused=True
-            )[0]
-            F = torch.zeros_like(Rr) if g is None else -g
+                    E.sum(), Rr, create_graph=create_graph, retain_graph=create_graph, allow_unused=True
+                )[0]
+                F = torch.zeros_like(Rr) if g is None else -g
             return E, F
 
 
@@ -957,9 +957,9 @@ if HAS_E3NN:
                 Rr = R if R.requires_grad else R.detach().requires_grad_(True)
                 E = self.energy(Rr)
                 g = torch.autograd.grad(
-                E.sum(), Rr, create_graph=create_graph, retain_graph=create_graph, allow_unused=True
-            )[0]
-            F = torch.zeros_like(Rr) if g is None else -g
+                    E.sum(), Rr, create_graph=create_graph, retain_graph=create_graph, allow_unused=True
+                )[0]
+                F = torch.zeros_like(Rr) if g is None else -g
             return E, F
 
 
