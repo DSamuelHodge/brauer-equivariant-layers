@@ -143,6 +143,10 @@ def _directed_edges(n_atoms: int) -> tuple[torch.Tensor, torch.Tensor]:
     return ii[mask], jj[mask]
 
 
+def _undirected_edges(n_atoms: int) -> tuple[torch.Tensor, torch.Tensor]:
+    return torch.triu_indices(n_atoms, n_atoms, offset=1)
+
+
 def _sym6_from_3x3(x: torch.Tensor) -> torch.Tensor:
     """Extract 6-vector s from x (..., 3, 3) such that s · u6 == u^T x u for any x."""
     return torch.stack(
@@ -190,7 +194,9 @@ class BrauerAlgMD17EnergyForce(nn.Module):
     and smooth RBF x cosine-cutoff edge weights (zero CG transforms, zero spherical harmonics).
 
     ``readout="node"`` uses a compact node-only invariant readout (low-data efficient);
-    ``readout="edge"`` adds pairwise invariants ``(v_i·v_j, u·v, u^T X u, tr(X_i X_j), u·Xv)``.
+    ``readout="edge"`` adds directed pairwise invariants ``(v_i·v_j, u·v, u^T X u, tr(X_i X_j), u·Xv)``;
+    ``readout="undirected_edge"`` evaluates strictly pair-symmetric ``O(3)`` (or chiral ``SO(3)``)
+    invariants on the ``N(N-1)/2`` unordered pairs ``i < j`` (exact same parameter count, half the readout MLP work).
     ``chiral=True`` adds the parity-odd ``SO(3)`` scalar triple product ``(v_0 x v_1) · u``
     so enantiomers are distinguishable under improper reflections (``det(g) = -1``).
     """
@@ -213,15 +219,18 @@ class BrauerAlgMD17EnergyForce(nn.Module):
         impl: str = "fast",
     ) -> None:
         super().__init__()
-        if readout not in ("node", "edge"):
-            raise ValueError(f"readout must be 'node' or 'edge', got {readout!r}.")
+        if readout not in ("node", "edge", "undirected_edge"):
+            raise ValueError(f"readout must be 'node', 'edge', or 'undirected_edge', got {readout!r}.")
         if impl not in ("fast", "reference"):
             raise ValueError(f"impl must be 'fast' or 'reference', got {impl!r}.")
         self.register_buffer("z_types", z_types)
         n_atoms = len(z_types)
         ei, ej = _directed_edges(n_atoms)
+        ui, uj = _undirected_edges(n_atoms)
         self.register_buffer("ei", ei)
         self.register_buffer("ej", ej)
+        self.register_buffer("ui", ui)
+        self.register_buffer("uj", uj)
         self.register_buffer("eye_mask", torch.eye(n_atoms, dtype=torch.bool).view(1, n_atoms, n_atoms, 1), persistent=False)
         self.register_buffer("rbf_centers", torch.linspace(0.5, 4.5, n_rbf))
         self.rcut = float(rcut)
@@ -278,7 +287,7 @@ class BrauerAlgMD17EnergyForce(nn.Module):
             nn.Linear(hidden, 1),
         )
 
-        if self.readout == "edge":
+        if self.readout in ("edge", "undirected_edge"):
             edge_inv_dim = n_rbf + 2 * c_s + 3 * c_v + 4 * c_m + (1 if self.chiral else 0)
             self.edge_out = nn.Sequential(
                 nn.Linear(edge_inv_dim, hidden),
@@ -390,6 +399,55 @@ class BrauerAlgMD17EnergyForce(nn.Module):
         xx_nn = torch.matmul(x_flat, xt_flat.transpose(-1, -2)).permute(0, 2, 3, 1)  # (B, N, N, c_m)
         xvu_nn = torch.matmul(xv, u_nn.transpose(-1, -2)).transpose(-1, -2)  # (B, N, N, c_m)
 
+        if self.readout == "undirected_edge":
+            # Evaluate strictly pair-symmetric O(3) (or chiral SO(3)) invariants on E/2 pairs (i < j).
+            # Under swap i <-> j: u -> -u, vu_ij <-> vu_ji, uxu_ij <-> uxu_ji, xvu_ij <-> xvu_ji.
+            ui, uj = self.ui, self.uj
+            vu_ij = vu_nn[:, ui, uj, :]
+            vu_ji = vu_nn[:, uj, ui, :]
+            uxu_ij = uxu_nn[:, ui, uj, :]
+            uxu_ji = uxu_nn[:, uj, ui, :]
+            xvu_ij = xvu_nn[:, ui, uj, :]
+            xvu_ji = xvu_nn[:, uj, ui, :]
+
+            lin_parts = [
+                vv_nn[:, ui, uj, :],
+                vu_ij + vu_ji,          # (v_i - v_j) · u_{ij}
+                uxu_ij + uxu_ji,        # u_{ij}^T (X_i + X_j) u_{ij}
+                xx_nn[:, ui, uj, :],    # tr(X_i X_j) = tr(X_j X_i)
+                xvu_ij + xvu_ji,        # (xv_i - xv_j) · u_{ij}
+            ]
+            if self.chiral and self.c_v >= 2:
+                c_vec = torch.linalg.cross(v[:, :, 0, :], v[:, :, 1, :], dim=-1)  # (B, N, 3)
+                u_u = u_nn[:, ui, uj, :]
+                triple = ((c_vec[:, ui, :] - c_vec[:, uj, :]) * u_u).sum(dim=-1, keepdim=True)
+                lin_parts.append(triple)
+
+            # Single fused asinh over symmetric linear terms + endpoints for symmetric products
+            n_lin = sum(t.shape[-1] for t in lin_parts)
+            a_all = torch.asinh(torch.cat((*lin_parts, vu_ij, vu_ji, uxu_ij, uxu_ji), dim=-1))
+            cv, cm = self.c_v, self.c_m
+            a_lin = a_all[..., :n_lin]
+            a_vu_ij = a_all[..., n_lin : n_lin + cv]
+            a_vu_ji = a_all[..., n_lin + cv : n_lin + 2 * cv]
+            a_uxu_ij = a_all[..., n_lin + 2 * cv : n_lin + 2 * cv + cm]
+            a_uxu_ji = a_all[..., n_lin + 2 * cv + cm :]
+
+            si, sj = s[:, ui, :], s[:, uj, :]
+            e_feat = torch.cat(
+                (
+                    rbf_nn[:, ui, uj, :],
+                    si + sj,
+                    si * sj,
+                    a_lin,
+                    a_vu_ij * a_vu_ji,
+                    a_uxu_ij * a_uxu_ji,
+                ),
+                dim=-1,
+            )
+            e_edge = (self.edge_out(e_feat) * env_nn[:, ui, uj, :]).sum(dim=(-2, -1))
+            return e_node + e_edge
+
         inv_parts = [
             vv_nn[:, ei, ej, :],
             vu_nn[:, ei, ej, :],
@@ -474,6 +532,41 @@ class BrauerAlgMD17EnergyForce(nn.Module):
         xi, xj = x[:, ei, :, :, :], x[:, ej, :, :, :]
         xvi = xv[:, ei, :, :]
         ue = u.unsqueeze(-2)  # (B, E, 1, 3)
+        if self.readout == "undirected_edge":
+            # Reference full-directed symmetrization: 0.5 * sum_{i != j} f(sym(i, j))
+            # Exact algebraic identity with E/2 undirected readout in _energy_fast!
+            xvj = xv[:, ej, :, :]
+            vu_ij = (vi * ue).sum(dim=-1)
+            vu_ji = -(vj * ue).sum(dim=-1)
+            uxu_ij = torch.einsum("bep,becpq,beq->bec", u, xi, u)
+            uxu_ji = torch.einsum("bep,becpq,beq->bec", u, xj, u)
+            lin_feats = [
+                torch.asinh((vi * vj).sum(dim=-1)),
+                torch.asinh(vu_ij + vu_ji),
+                torch.asinh(uxu_ij + uxu_ji),
+                torch.asinh((xi * xj.transpose(-1, -2)).sum(dim=(-2, -1))),
+                torch.asinh(((xvi - xvj) * ue).sum(dim=-1)),
+            ]
+            if self.chiral and self.c_v >= 2:
+                ci = torch.linalg.cross(vi[:, :, 0, :], vi[:, :, 1, :], dim=-1)
+                cj = torch.linalg.cross(vj[:, :, 0, :], vj[:, :, 1, :], dim=-1)
+                triple = ((ci - cj) * u).sum(dim=-1, keepdim=True)
+                lin_feats.append(torch.asinh(triple))
+            si, sj = s[:, ei, :], s[:, ej, :]
+            e_feat = torch.cat(
+                (
+                    rbf,
+                    si + sj,
+                    si * sj,
+                    *lin_feats,
+                    torch.asinh(vu_ij) * torch.asinh(vu_ji),
+                    torch.asinh(uxu_ij) * torch.asinh(uxu_ji),
+                ),
+                dim=-1,
+            )
+            e_edge = 0.5 * (self.edge_out(e_feat) * env).sum(dim=(-2, -1))
+            return e_node + e_edge
+
         feats = [
             rbf,
             s[:, ei, :],
@@ -692,6 +785,7 @@ def run_split(
         ("Brauer SO(3) pair-E", lambda: BrauerPairMD17EnergyForce(z, hidden=32), 0.015),
         ("BrauerAlg O(3) 1h-node", lambda: BrauerAlgMD17EnergyForce(z, n_hops=1, readout="node"), 0.01),
         ("BrauerAlg O(3) 1h-edge", lambda: BrauerAlgMD17EnergyForce(z, n_hops=1, readout="edge"), 0.01),
+        ("BrauerAlg O(3) 1h-undir", lambda: BrauerAlgMD17EnergyForce(z, n_hops=1, readout="undirected_edge"), 0.01),
         ("BrauerAlg O(3) 2h-edge", lambda: BrauerAlgMD17EnergyForce(z, n_hops=2, readout="edge"), 0.008),
     ]
     if HAS_E3NN:
