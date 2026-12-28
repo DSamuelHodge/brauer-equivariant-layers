@@ -564,3 +564,97 @@ def reduce_diagram_basis(
         elapsed_ms=elapsed_ms,
         driver_used=driver_used,
     )
+
+
+def lazy_gram_cholesky_reduce(
+    group: str | Group,
+    k: int,
+    l: int,
+    n: int,
+    *,
+    signed_cap: bool = False,
+    rel_tol: float = 1e-11,
+    max_rank: int | None = None,
+    diagrams: list[PartitionDiagram] | None = None,
+) -> BasisReduction:
+    """Streaming pivoted Cholesky basis reduction without allocating the full ``D x D`` Gram.
+
+    Evaluates analytical Gram inner products ``G_{i, j}`` on demand for ``O(n)``, ``Sp(n)``,
+    and ``S_n``, keeping peak memory ``O(r * D)`` instead of ``O(D^2)`` (and avoiding
+    ``n^{l+k}`` dense matrices completely).
+    """
+    g = Group.parse(group)
+    if g == Group.SO:
+        raise ValueError("lazy_gram_cholesky_reduce supports O(n), Sp(n), and S_n; use reduce_diagram_basis for SO(n).")
+    if diagrams is None:
+        diagrams = generate_diagrams(g, k, l, n)
+    full_count = len(diagrams)
+    t0 = time.perf_counter()
+    if full_count == 0:
+        return BasisReduction(
+            group=g, n=n, k=k, l=l, method="lazy_gram_cholesky",
+            full_count=0, rank=0, selected_indices=(), selected_diagrams=(),
+            singular_values=torch.empty(0, dtype=torch.float64),
+            tol=0.0, condition_number=0.0, elapsed_ms=0.0, driver_used="lazy_analytic",
+        )
+
+    total_verts = diagrams[0].l + diagrams[0].k
+
+    def _entry(i: int, j: int) -> float:
+        if g in (Group.O, Group.SN):
+            return float(n ** _union_find_components(total_verts, diagrams[i].blocks, diagrams[j].blocks))
+        return _symplectic_gram_entry(diagrams[i], diagrams[j], n, signed_cap=signed_cap)
+
+    diag = torch.tensor([_entry(i, i) for i in range(full_count)], dtype=torch.float64)
+    g_max = float(diag.max().item()) if full_count > 0 else 0.0
+    tol = rel_tol * g_max
+    limit = full_count if max_rank is None else min(full_count, max_rank)
+
+    selected: list[int] = []
+    factors: list[torch.Tensor] = []
+    pivots: list[float] = []
+    used = [False] * full_count
+
+    for _ in range(limit):
+        # Mask already selected columns
+        cand_diag = diag.clone()
+        for s_idx in selected:
+            cand_diag[s_idx] = -1.0
+        pivot = int(torch.argmax(cand_diag).item())
+        piv_val = float(cand_diag[pivot].item())
+        if piv_val <= tol:
+            break
+        selected.append(pivot)
+        used[pivot] = True
+        pivots.append(math.sqrt(piv_val))
+
+        # Compute single Gram column on demand!
+        col = torch.tensor([_entry(i, pivot) for i in range(full_count)], dtype=torch.float64)
+        for f_vec in factors:
+            col = col - f_vec[pivot] * f_vec
+        f_new = col / math.sqrt(piv_val)
+        factors.append(f_new)
+        diag = (diag - f_new * f_new).clamp(min=0.0)
+
+    order = torch.argsort(torch.tensor(selected, dtype=torch.long))
+    selected_sorted = tuple(selected[int(i)] for i in order.tolist())
+    sv_est = torch.tensor(pivots, dtype=torch.float64)
+    cond = float((sv_est[0] / sv_est[-1]).item()) if sv_est.numel() > 0 and sv_est[-1] > 0 else float("inf")
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+    return BasisReduction(
+        group=g,
+        n=n,
+        k=k,
+        l=l,
+        method="lazy_gram_cholesky",
+        full_count=full_count,
+        rank=len(selected_sorted),
+        selected_indices=selected_sorted,
+        selected_diagrams=tuple(diagrams[i] for i in selected_sorted),
+        singular_values=sv_est,
+        tol=tol,
+        condition_number=cond,
+        elapsed_ms=elapsed_ms,
+        driver_used="lazy_analytic",
+    )

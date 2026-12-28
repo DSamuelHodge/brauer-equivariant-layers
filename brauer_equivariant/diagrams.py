@@ -265,6 +265,157 @@ class PartitionDiagram:
 
         return PartitionDiagram(k=other.k, l=self.l, blocks=tuple(out_blocks)), num_loops
 
+    def compose_signed(
+        self,
+        other: "PartitionDiagram",
+        n: int,
+        group: str | Group = Group.O,
+        *,
+        signed_cap: bool = False,
+    ) -> tuple["PartitionDiagram", float]:
+        """Vertically compose ``self ∘ other`` with the EXACT scalar coefficient in ``C(G)``.
+
+        For ``O(n)`` and ``S_n``, returns ``(d_comp, float(n ** num_loops))``.
+        For ``Sp(n)`` (even ``n = 2m``), walks both closed loops and open outer-strand
+        paths multiplying alternating ``I_2`` / ``±J_2`` blocks to return the exact signed
+        coefficient ``± n ** num_loops`` (matching ``F(self) @ F(other)`` identically for
+        both ``signed_cap=False`` and ``signed_cap=True``).
+        """
+        g = Group.parse(group)
+        if g == Group.SO and not (self.is_brauer and other.is_brauer):
+            raise NotImplementedError(
+                "Signed diagrammatic composition is implemented for Brauer (O/Sp/Brauer-SO) and S_n diagrams."
+            )
+        comp, loops = self.compose(other)
+        if g != Group.SP:
+            return comp, float(n**loops)
+
+        if n < 2 or n % 2 != 0:
+            raise ValueError(f"Sp(n) requires even n >= 2, got n={n}.")
+        if not (self.is_brauer and other.is_brauer):
+            raise ValueError("Sp(n) composition requires Brauer diagrams.")
+
+        l_top = self.l
+        m_mid = self.k
+        total = l_top + m_mid + other.k
+        cap_sign = -1 if signed_cap else 1
+
+        # Adjacency: adj[v] = [(neighbor, tag)] where tag in {0: I_2, 1: +J_2, -1: -J_2}
+        adj: list[list[tuple[int, int]]] = [[] for _ in range(total)]
+
+        # self edges: top [0, l_top), mid [l_top, l_top + m_mid)
+        for r, u in self.blocks:
+            if r < l_top and u < l_top:
+                tag = 1
+            elif r >= l_top and u >= l_top:
+                tag = cap_sign
+            else:
+                tag = 0
+            adj[r].append((u, tag))
+            adj[u].append((r, -tag))
+
+        # other edges shifted by l_top: mid [l_top, l_top + m_mid), bot [l_top + m_mid, total)
+        shift = l_top
+        for r0, u0 in other.blocks:
+            r, u = r0 + shift, u0 + shift
+            if r0 < other.l and u0 < other.l:
+                tag = 1
+            elif r0 >= other.l and u0 >= other.l:
+                tag = cap_sign
+            else:
+                tag = 0
+            adj[r].append((u, tag))
+            adj[u].append((r, -tag))
+
+        def _is_outer(v: int) -> bool:
+            return v < l_top or v >= l_top + m_mid
+
+        def _to_comp_idx(v: int) -> int:
+            return v if v < l_top else v - m_mid
+
+        def _mul_step(sign: int, j_cnt: int, tag: int) -> tuple[int, int]:
+            if tag == 0:
+                return sign, j_cnt
+            if tag == 1:
+                return sign, j_cnt + 1
+            return -sign, j_cnt + 1
+
+        coeff = 1.0
+        visited = [False] * total
+
+        # 1. Open strands connecting outer vertices a < b
+        for start in range(total):
+            if not _is_outer(start) or visited[start]:
+                continue
+            sign, j_cnt = 1, 0
+            prev = -1
+            cur = start
+            while True:
+                visited[cur] = True
+                # Outer vertex has degree 1; internal middle vertex has degree 2
+                if prev == -1:
+                    nxt, tag = adj[cur][0]
+                else:
+                    n0, t0 = adj[cur][0]
+                    n1, t1 = adj[cur][1]
+                    nxt, tag = (n1, t1) if n0 == prev else (n0, t0)
+                sign, j_cnt = _mul_step(sign, j_cnt, tag)
+                prev, cur = cur, nxt
+                if _is_outer(cur):
+                    visited[cur] = True
+                    break
+
+            a, b = _to_comp_idx(start), _to_comp_idx(cur)
+            # Ensure we orient a -> b (if reversed, transpose/negate odd J_2 parity)
+            if a > b:
+                a, b = b, a
+                if j_cnt % 2 == 1:
+                    sign = -sign
+            if a < l_top and b >= l_top:
+                # Through-pair: canonical I_2
+                assert j_cnt % 2 == 0
+                if (j_cnt // 2) % 2 == 1:
+                    sign = -sign
+            elif b < l_top:
+                # Top-pair: canonical +J_2
+                assert j_cnt % 2 == 1
+                if ((j_cnt - 1) // 2) % 2 == 1:
+                    sign = -sign
+            else:
+                # Bottom-pair: canonical cap_sign * (+J_2)
+                assert j_cnt % 2 == 1
+                if ((j_cnt - 1) // 2) % 2 == 1:
+                    sign = -sign
+                sign *= cap_sign
+            coeff *= float(sign)
+
+        # 2. Closed internal loops
+        for start in range(l_top, l_top + m_mid):
+            if visited[start]:
+                continue
+            sign, j_cnt = 1, 0
+            prev = -1
+            cur = start
+            while True:
+                visited[cur] = True
+                n0, t0 = adj[cur][0]
+                n1, t1 = adj[cur][1]
+                if prev == -1:
+                    nxt, tag = n0, t0
+                else:
+                    nxt, tag = (n1, t1) if n0 == prev else (n0, t0)
+                sign, j_cnt = _mul_step(sign, j_cnt, tag)
+                prev, cur = cur, nxt
+                if cur == start:
+                    break
+            if j_cnt % 2 != 0:
+                return comp, 0.0
+            if (j_cnt // 2) % 2 == 1:
+                sign = -sign
+            coeff *= float(sign * n)
+
+        return comp, coeff
+
     def tensor(self, other: "PartitionDiagram") -> "PartitionDiagram":
         """Horizontal composition (tensor product) ``self ⊗ other``."""
         new_l = self.l + other.l
