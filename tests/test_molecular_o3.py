@@ -127,3 +127,83 @@ def test_brauer_pair_baseline_runs_with_multi_prefix() -> None:
     E, F = m(R, create_graph=True)
     assert E.shape == (2,) and F.shape == (2, 9, 3)
     (E.pow(2).mean() + F.pow(2).mean()).backward()
+
+
+@pytest.mark.parametrize("n_hops,readout,chiral", [
+    (1, "node", False),
+    (1, "edge", False),
+    (2, "edge", False),
+    (1, "edge", True),
+])
+def test_brauer_alg_fast_matches_reference_parity_and_double_backward(
+    n_hops: int, readout: str, chiral: bool
+) -> None:
+    torch.manual_seed(17)
+    z_types = torch.tensor([6, 6, 8, 1, 1, 1, 1, 1, 1], dtype=torch.long)
+    m_ref = BrauerAlgMD17EnergyForce(
+        z_types, c_s=8, c_v=4, c_m=3, n_hops=n_hops, readout=readout, chiral=chiral, hidden=16, impl="reference"
+    ).double()
+    with torch.no_grad():
+        for alg in m_ref.alg_layers:
+            alg.linear.bias_weight.normal_(0.0, 0.2)
+    m_fast = BrauerAlgMD17EnergyForce(
+        z_types, c_s=8, c_v=4, c_m=3, n_hops=n_hops, readout=readout, chiral=chiral, hidden=16, impl="fast"
+    ).double()
+    m_fast.load_state_dict(m_ref.state_dict())
+
+    R0 = torch.randn(3, 9, 3, dtype=torch.float64) * 0.85
+    R0 = R0 - R0.mean(dim=1, keepdim=True)
+    Et = torch.randn(3, dtype=torch.float64)
+    Ft = torch.randn_like(R0)
+
+    Ra = R0.clone().requires_grad_(True)
+    Er, Fr = m_ref(Ra, create_graph=True)
+    ((Er - Et).pow(2).mean() + 10.0 * (Fr - Ft).pow(2).mean()).backward()
+
+    Rb = R0.clone().requires_grad_(True)
+    Ef, Ff = m_fast(Rb, create_graph=True)
+    ((Ef - Et).pow(2).mean() + 10.0 * (Ff - Ft).pow(2).mean()).backward()
+
+    torch.testing.assert_close(Ef, Er, atol=1e-12, rtol=1e-12)
+    torch.testing.assert_close(Ff, Fr, atol=1e-12, rtol=1e-12)
+    for (n, pf), (_, pr) in zip(m_fast.named_parameters(), m_ref.named_parameters()):
+        if pr.grad is not None:
+            torch.testing.assert_close(pf.grad, pr.grad, atol=1e-11, rtol=1e-11, msg=f"grad mismatch on {n}")
+
+
+@pytest.mark.parametrize("chiral", [False, True])
+def test_brauer_alg_full_physical_and_group_invariants(chiral: bool) -> None:
+    torch.manual_seed(23)
+    z_types = torch.tensor([6, 6, 8, 1, 1, 1, 1, 1, 1], dtype=torch.long)
+    model = BrauerAlgMD17EnergyForce(
+        z_types, c_s=8, c_v=4, c_m=3, n_hops=1, readout="edge", chiral=chiral, hidden=16, impl="fast"
+    ).double().eval()
+    R = torch.randn(3, 9, 3, dtype=torch.float64) * 0.9
+    R = R - R.mean(dim=1, keepdim=True)
+    E0, F0 = model(R, create_graph=False)
+
+    # Translation T(3)
+    t = torch.randn(3, 1, 3, dtype=torch.float64) * 10.0
+    Et, Ft = model(R + t, create_graph=False)
+    torch.testing.assert_close(Et, E0, atol=1e-12, rtol=1e-12)
+    torch.testing.assert_close(Ft, F0, atol=1e-12, rtol=1e-12)
+
+    # Same-species permutation S_N (swap C and permute H)
+    perm = torch.tensor([1, 0, 2, 5, 3, 8, 4, 7, 6], dtype=torch.long)
+    assert torch.equal(z_types[perm], z_types)
+    Ep, Fp = model(R[:, perm, :], create_graph=False)
+    torch.testing.assert_close(Ep, E0, atol=1e-12, rtol=1e-12)
+    torch.testing.assert_close(Fp, F0[:, perm, :], atol=1e-12, rtol=1e-12)
+
+    # Noether conservation: total linear force = 0 and total torque = 0
+    assert F0.sum(dim=1).abs().max().item() < 1e-12
+    assert torch.linalg.cross(R, F0, dim=-1).sum(dim=1).abs().max().item() < 1e-12
+
+    # Central finite-difference check: F == -dE/dR
+    eps = 1e-6
+    for i in (0, 2, 5):
+        for a in range(3):
+            Rp = R.clone(); Rp[:, i, a] += eps
+            Rm = R.clone(); Rm[:, i, a] -= eps
+            fd = -(model.energy(Rp) - model.energy(Rm)) / (2 * eps)
+            torch.testing.assert_close(fd, F0[:, i, a], atol=1e-7, rtol=1e-7)
