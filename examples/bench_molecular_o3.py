@@ -232,6 +232,7 @@ class BrauerAlgMD17EnergyForce(nn.Module):
         dropout: float = 0.0,
         impl: str = "fast",
         neighbor_list: bool = False,
+        edge_asinh: bool = True,
     ) -> None:
         super().__init__()
         if readout not in ("node", "edge", "undirected_edge"):
@@ -252,6 +253,7 @@ class BrauerAlgMD17EnergyForce(nn.Module):
         self.register_buffer("rbf_centers", torch.linspace(0.5, 4.5, n_rbf))
         self.rcut = float(rcut)
         self.cutoff_type = cutoff_type
+        self.c_s = int(c_s)
         self.c_v = int(c_v)
         self.c_m = int(c_m)
         self.n_hops = int(n_hops)
@@ -259,6 +261,7 @@ class BrauerAlgMD17EnergyForce(nn.Module):
         self.chiral = bool(chiral)
         self.impl = impl
         self.neighbor_list = bool(neighbor_list)
+        self.edge_asinh = bool(edge_asinh)
         self.norm_scale = 4.0
 
         self.z_emb = nn.Embedding(10, c_s)
@@ -477,7 +480,8 @@ class BrauerAlgMD17EnergyForce(nn.Module):
                 lin_parts.append(((ci - cj) * u_u).sum(dim=-1, keepdim=True))
 
             n_lin = sum(t.shape[-1] for t in lin_parts)
-            a_all = torch.asinh(torch.cat((*lin_parts, vu_ij, vu_ji, uxu_ij, uxu_ji), dim=-1))
+            cat_all = torch.cat((*lin_parts, vu_ij, vu_ji, uxu_ij, uxu_ji), dim=-1)
+            a_all = torch.asinh(cat_all) if self.edge_asinh else cat_all
             cv, cm = self.c_v, self.c_m
             a_lin = a_all[:, :n_lin]
             a_vu_ij = a_all[:, n_lin : n_lin + cv]
@@ -513,15 +517,27 @@ class BrauerAlgMD17EnergyForce(nn.Module):
         if self.chiral and self.c_v >= 2:
             triple = (torch.linalg.cross(vi[:, 0, :], vi[:, 1, :], dim=-1) * u).sum(dim=-1, keepdim=True)
             inv_parts.append(triple)
-        inv_asinh = torch.asinh(torch.cat(inv_parts, dim=-1))
+        raw_inv = torch.cat(inv_parts, dim=-1)
+        inv_asinh = torch.asinh(raw_inv) if self.edge_asinh else raw_inv
         e_feat = torch.cat((rbf, s[b_idx, ei], s[b_idx, ej], inv_asinh), dim=-1)
         e_val = (self.edge_out(e_feat) * env).squeeze(-1)
         e_edge = R.new_zeros(b)
         e_edge.index_add_(0, b_idx, e_val)
         return e_node + e_edge
 
+    def _apply_edge_w(self, mlp: nn.Sequential, s: torch.Tensor, rbf_nn: torch.Tensor, env_nn: torch.Tensor) -> torch.Tensor:
+        """Factored dense edge MLP: avoids O(N^2) s_i/s_j gathers, cat, zeros, and index_put_."""
+        l0: nn.Linear = mlp[0]  # type: ignore[assignment]
+        w = l0.weight
+        cs = self.c_s
+        h_si = torch.nn.functional.linear(s, w[:, :cs], l0.bias)  # (B, N, hidden)
+        h_sj = torch.nn.functional.linear(s, w[:, cs : 2 * cs])   # (B, N, hidden)
+        h_r = torch.nn.functional.linear(rbf_nn, w[:, 2 * cs :])  # (B, N, N, hidden)
+        h = torch.nn.functional.silu(h_si.unsqueeze(2) + h_sj.unsqueeze(1) + h_r)
+        return mlp[2](h) * env_nn
+
     def _energy_fast(self, R: torch.Tensor) -> torch.Tensor:
-        """Exact-parity v2 energy path (zero 5D edge gathers, dense matmul agg, reused invariants)."""
+        """Exact-parity v3 energy path (factored dense edge MLP, zero index_put_, zero transpose GEMMs)."""
         b, n_atoms, _ = R.shape
         ei, ej = self.ei, self.ej
 
@@ -536,18 +552,13 @@ class BrauerAlgMD17EnergyForce(nn.Module):
         rbf_nn = torch.exp(-((r_len_nn - self.rbf_centers) ** 2) * 2.0) * env_nn
 
         u6_nn = _u6_from_u(u_nn)  # (B, N, N, 6)
-        rbf = rbf_nn[:, ei, ej, :]
-        env = env_nn[:, ei, ej, :]
 
         s = self.z_emb(self.z_types).unsqueeze(0).expand(b, -1, -1)  # (B, N, c_s)
-        e_in = torch.cat((s[:, ei, :], s[:, ej, :], rbf), dim=-1)
-        ew = self.edge_w1(e_in) * env
-        wv_nn = torch.zeros(b, n_atoms, n_atoms, self.c_v, device=R.device, dtype=R.dtype)
-        wm_nn = torch.zeros(b, n_atoms, n_atoms, self.c_m, device=R.device, dtype=R.dtype)
-        wv_nn[:, ei, ej, :] = ew[..., : self.c_v]
-        wm_nn[:, ei, ej, :] = ew[..., self.c_v :]
+        ew_nn = self._apply_edge_w(self.edge_w1, s, rbf_nn, env_nn)
+        wv_nn = ew_nn[..., : self.c_v]
+        wm_nn = ew_nn[..., self.c_v :]
 
-        # Dense matmul aggregation (zero 5D x_msg allocation, zero index_add_ scatter-add)
+        # Dense matmul aggregation (zero 5D x_msg allocation, zero zeros+index_put_)
         v = torch.matmul(wv_nn.transpose(-1, -2), u_nn) / self.norm_scale  # (B, N, c_v, 3)
         x6 = torch.matmul(wm_nn.transpose(-1, -2), u6_nn) / self.norm_scale  # (B, N, c_m, 6)
         x = _mat3x3_from_sym6(x6)  # (B, N, c_m, 3, 3)
@@ -556,20 +567,17 @@ class BrauerAlgMD17EnergyForce(nn.Module):
         last_n_inv = None
         for hop in range(self.n_hops):
             if hop > 0:
-                e_in_h = torch.cat((s[:, ei, :], s[:, ej, :], rbf), dim=-1)
-                ew_h = self.hop_w[hop - 1](e_in_h) * env
-                wv_h_nn = torch.zeros(b, n_atoms, n_atoms, self.c_v, device=R.device, dtype=R.dtype)
-                wm_h_nn = torch.zeros(b, n_atoms, n_atoms, self.c_m, device=R.device, dtype=R.dtype)
-                wv_h_nn[:, ei, ej, :] = ew_h[..., : self.c_v]
-                wm_h_nn[:, ei, ej, :] = ew_h[..., self.c_v :]
+                ew_h_nn = self._apply_edge_w(self.hop_w[hop - 1], s, rbf_nn, env_nn)
+                wv_h_nn = ew_h_nn[..., : self.c_v]
+                wm_h_nn = ew_h_nn[..., self.c_v :]
                 v = v + torch.matmul(wv_h_nn.transpose(-1, -2), u_nn) / self.norm_scale
                 x = x + _mat3x3_from_sym6(torch.matmul(wm_h_nn.transpose(-1, -2), u6_nn) / self.norm_scale)
 
             x = self.alg_layers[hop](x)
-            vm = self.v_mix[hop](v.transpose(-1, -2)).transpose(-1, -2)  # (B, N, c_m, 3)
+            vm = torch.matmul(self.v_mix[hop].weight, v)  # (B, N, c_m, 3), zero transposes
             xv = torch.matmul(x, vm.unsqueeze(-1)).squeeze(-1)  # (B, N, c_m, 3)
-            xv_proj = self.xv_mix[hop](xv.transpose(-1, -2)).transpose(-1, -2)
-            v = self.v_self[hop](v.transpose(-1, -2)).transpose(-1, -2) + xv_proj
+            xv_proj = torch.matmul(self.xv_mix[hop].weight, xv)
+            v = torch.matmul(self.v_self[hop].weight, v) + xv_proj
 
             n_inv = self._node_invariants(s, v, x, xv, self.alg_layers[hop])
             s = s + self.node_update[hop](n_inv)
@@ -617,9 +625,10 @@ class BrauerAlgMD17EnergyForce(nn.Module):
                 triple = ((c_vec[:, ui, :] - c_vec[:, uj, :]) * u_u).sum(dim=-1, keepdim=True)
                 lin_parts.append(triple)
 
-            # Single fused asinh over symmetric linear terms + endpoints for symmetric products
+            # Single fused asinh (optional via edge_asinh) over symmetric linear terms + endpoints
             n_lin = sum(t.shape[-1] for t in lin_parts)
-            a_all = torch.asinh(torch.cat((*lin_parts, vu_ij, vu_ji, uxu_ij, uxu_ji), dim=-1))
+            cat_all = torch.cat((*lin_parts, vu_ij, vu_ji, uxu_ij, uxu_ji), dim=-1)
+            a_all = torch.asinh(cat_all) if self.edge_asinh else cat_all
             cv, cm = self.c_v, self.c_m
             a_lin = a_all[..., :n_lin]
             a_vu_ij = a_all[..., n_lin : n_lin + cv]
@@ -657,10 +666,11 @@ class BrauerAlgMD17EnergyForce(nn.Module):
             triple = (torch.linalg.cross(vi01[:, :, 0, :], vi01[:, :, 1, :], dim=-1) * u).sum(dim=-1, keepdim=True)
             inv_parts.append(triple)
 
-        # Single fused asinh over all edge invariants
-        inv_asinh = torch.asinh(torch.cat(inv_parts, dim=-1))
-        e_feat = torch.cat((rbf, s[:, ei, :], s[:, ej, :], inv_asinh), dim=-1)
-        e_edge = (self.edge_out(e_feat) * env).sum(dim=(-2, -1))
+        # Single fused asinh (optional via edge_asinh) over all edge invariants
+        raw_inv = torch.cat(inv_parts, dim=-1)
+        inv_asinh = torch.asinh(raw_inv) if self.edge_asinh else raw_inv
+        e_feat = torch.cat((rbf_nn[:, ei, ej, :], s[:, ei, :], s[:, ej, :], inv_asinh), dim=-1)
+        e_edge = (self.edge_out(e_feat) * env_nn[:, ei, ej, :]).sum(dim=(-2, -1))
         return e_node + e_edge
 
     def _energy_reference(self, R: torch.Tensor) -> torch.Tensor:
@@ -734,18 +744,19 @@ class BrauerAlgMD17EnergyForce(nn.Module):
             vu_ji = -(vj * ue).sum(dim=-1)
             uxu_ij = torch.einsum("bep,becpq,beq->bec", u, xi, u)
             uxu_ji = torch.einsum("bep,becpq,beq->bec", u, xj, u)
+            _phi = torch.asinh if self.edge_asinh else (lambda t: t)
             lin_feats = [
-                torch.asinh((vi * vj).sum(dim=-1)),
-                torch.asinh(vu_ij + vu_ji),
-                torch.asinh(uxu_ij + uxu_ji),
-                torch.asinh((xi * xj.transpose(-1, -2)).sum(dim=(-2, -1))),
-                torch.asinh(((xvi - xvj) * ue).sum(dim=-1)),
+                _phi((vi * vj).sum(dim=-1)),
+                _phi(vu_ij + vu_ji),
+                _phi(uxu_ij + uxu_ji),
+                _phi((xi * xj.transpose(-1, -2)).sum(dim=(-2, -1))),
+                _phi(((xvi - xvj) * ue).sum(dim=-1)),
             ]
             if self.chiral and self.c_v >= 2:
                 ci = torch.linalg.cross(vi[:, :, 0, :], vi[:, :, 1, :], dim=-1)
                 cj = torch.linalg.cross(vj[:, :, 0, :], vj[:, :, 1, :], dim=-1)
                 triple = ((ci - cj) * u).sum(dim=-1, keepdim=True)
-                lin_feats.append(torch.asinh(triple))
+                lin_feats.append(_phi(triple))
             si, sj = s[:, ei, :], s[:, ej, :]
             e_feat = torch.cat(
                 (
@@ -753,30 +764,31 @@ class BrauerAlgMD17EnergyForce(nn.Module):
                     si + sj,
                     si * sj,
                     *lin_feats,
-                    torch.asinh(vu_ij) * torch.asinh(vu_ji),
-                    torch.asinh(uxu_ij) * torch.asinh(uxu_ji),
+                    _phi(vu_ij) * _phi(vu_ji),
+                    _phi(uxu_ij) * _phi(uxu_ji),
                 ),
                 dim=-1,
             )
             e_edge = 0.5 * (self.edge_out(e_feat) * env).sum(dim=(-2, -1))
             return e_node + e_edge
 
+        _phi = torch.asinh if self.edge_asinh else (lambda t: t)
         feats = [
             rbf,
             s[:, ei, :],
             s[:, ej, :],
-            torch.asinh((vi * vj).sum(dim=-1)),
-            torch.asinh((vi * ue).sum(dim=-1)),
-            torch.asinh((vj * ue).sum(dim=-1)),
-            torch.asinh(torch.einsum("bep,becpq,beq->bec", u, xi, u)),
-            torch.asinh(torch.einsum("bep,becpq,beq->bec", u, xj, u)),
-            torch.asinh((xi * xj.transpose(-1, -2)).sum(dim=(-2, -1))),
-            torch.asinh((xvi * ue).sum(dim=-1)),
+            _phi((vi * vj).sum(dim=-1)),
+            _phi((vi * ue).sum(dim=-1)),
+            _phi((vj * ue).sum(dim=-1)),
+            _phi(torch.einsum("bep,becpq,beq->bec", u, xi, u)),
+            _phi(torch.einsum("bep,becpq,beq->bec", u, xj, u)),
+            _phi((xi * xj.transpose(-1, -2)).sum(dim=(-2, -1))),
+            _phi((xvi * ue).sum(dim=-1)),
         ]
         if self.chiral and self.c_v >= 2:
             # Parity-odd SO(3)-invariant scalar triple product: (v_0 x v_1) · u
             triple = (torch.linalg.cross(vi[:, :, 0, :], vi[:, :, 1, :], dim=-1) * u).sum(dim=-1, keepdim=True)
-            feats.append(torch.asinh(triple))
+            feats.append(_phi(triple))
         e_feat = torch.cat(feats, dim=-1)
         e_edge = (self.edge_out(e_feat) * env).sum(dim=(-2, -1))
         return e_node + e_edge
